@@ -1,0 +1,1761 @@
+openapi: 3.0.3
+info:
+  title: Cart Court API
+  version: 0.1.0
+  description: |
+    Ask before you buy. A user files a purchase request with their reasons; other users
+    approve or reject it during a mandatory cooling-off period whose length scales with the
+    price; the requester then records what they actually did, and follow-ups ask later
+    whether they still want it or regret buying it.
+
+    Authentication: Supabase Auth access tokens (`Authorization: Bearer <jwt>`).
+    Money is in integer cents.
+
+    Push notifications (Expo push for the mobile app, Web Push for the PWA) carry a title, a
+    body, and `data.path`: the in-app route to open, one of `/r/{requestId}` (cooling-off ended,
+    new votes or comments on your request, the AI reviewer weighed in, a circle member asks for a
+    review) or `/follow-ups` (a check-in is due). Web Push payloads are JSON
+    `{"title", "body", "path"}`. Web and mobile share these routes, so
+    `https://<web origin>/r/{requestId}` links open the app when it is installed; circle invites
+    are shared as `https://<web origin>/join/{inviteCode}`.
+
+    Reviewer accuracy: a vote is resolved once the requester answers the check-in that shows
+    whether buying was right: `satisfaction_30d` for `bought`/`caved` (right unless they regret
+    it), otherwise `still_want_30d`, or `still_want_7d` until that is answered (right if they
+    still want it). An `approve` vote is correct when buying was right; a `reject` vote when it
+    was not.
+
+    Accounts and limits: staff can suspend an account (`Profile.suspension`). A suspended
+    account can still read, manage push targets, and delete itself; any other change answers
+    403 `account_suspended`, and others stop seeing its requests, votes, and comments. Any
+    operation may answer 429 `rate_limited` with `Retry-After` (seconds) when the caller, or a
+    signed-out client's IP address, sends too many requests. The `admin` operations are for
+    staff (`Profile.isStaff`, granted with `cartcourt staff add <email>`); others get 403
+    `forbidden`.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - bearerAuth: []
+tags:
+  - name: system
+  - name: profile
+  - name: account
+  - name: requests
+  - name: votes
+  - name: comments
+  - name: follow-ups
+  - name: stats
+  - name: safety
+  - name: uploads
+  - name: push
+  - name: circles
+  - name: admin
+
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      tags: [system]
+      security: []
+      responses:
+        "200":
+          description: The API and its database are reachable.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /v1/me:
+    get:
+      operationId: getMe
+      tags: [profile]
+      description: Returns the caller's profile, creating it on first call.
+      responses:
+        "200":
+          description: The caller's profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      operationId: updateMe
+      tags: [profile]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateProfile" }
+      responses:
+        "200":
+          description: The updated profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: deleteMe
+      tags: [account]
+      description: Permanently deletes the account and all data it owns.
+      responses:
+        "204": { description: Account deleted. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/me/requests:
+    get:
+      operationId: listMyRequests
+      tags: [requests]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/RequestStatus" }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: The caller's requests (including moderated ones), newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RequestPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/me/follow-ups:
+    get:
+      operationId: listMyFollowUps
+      tags: [follow-ups]
+      description: |
+        Deciding a request schedules check-ins, each due at 7 pm in the user's time zone:
+        `skipped` and `wishlisted` get `still_want_7d` and `still_want_30d` (7 and 30 days later);
+        `bought` and `caved` get `satisfaction_30d`. A push notification goes out when one is due.
+      parameters:
+        - name: pending
+          in: query
+          description: "`true`: due and unanswered (the to-do list). `false`: all, including upcoming and answered."
+          schema: { type: boolean, default: true }
+      responses:
+        "200":
+          description: The caller's follow-ups, soonest due first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FollowUpList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/me/stats:
+    get:
+      operationId: getMyStats
+      tags: [stats]
+      responses:
+        "200":
+          description: Lifetime stats for the caller.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/feed:
+    get:
+      operationId: listFeed
+      tags: [requests]
+      description: |
+        Requests still cooling off, closest deadline first; never the caller's own. Without
+        `circleId`: `public` and `anonymous` requests, browsable signed out. With `circleId`: that
+        circle's requests, for its members only (404 otherwise). Signed-in callers do not see
+        requests from users they blocked or who blocked them.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - name: circleId
+          in: query
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of requests.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RequestPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests:
+    post:
+      operationId: createRequest
+      tags: [requests]
+      description: |
+        The server sets the cooling-off deadline from the price. Posting `public` or `anonymous`
+        needs a posting allowance (see `getPostingAllowance`), else 403 `reviews_required`.
+        `circle` needs the `circleId` of a circle the caller belongs to.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRequest" }
+      responses:
+        "201":
+          description: The created request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Request" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/me/posting-allowance:
+    get:
+      operationId: getPostingAllowance
+      tags: [requests]
+      description: |
+        Review before you ask: after a first free one, each `public` or `anonymous` request needs
+        `reviewsRequired` votes on other people's requests cast since the caller's previous
+        such request. The requirement is waived while there are not enough requests to review.
+        Circle and unlisted requests are always allowed.
+      responses:
+        "200":
+          description: Whether the caller may post to the feed now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PostingAllowance" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    get:
+      operationId: getRequest
+      tags: [requests]
+      description: |
+        Readable by anyone with the link. The vote tally is hidden until the caller has voted,
+        unless the caller owns the request or the cooling-off period is over. Requests hidden by
+        moderation, by a suspended author, or by a user in a block relationship with the caller,
+        are 404 to all but the owner.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Request" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: deleteRequest
+      tags: [requests]
+      description: |
+        Owner only (404 otherwise). Deletes the request with its votes, comments, check-ins, and
+        photos; photos another of the caller's requests still uses are kept.
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}/withdraw:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    post:
+      operationId: withdrawRequest
+      tags: [requests]
+      description: The owner gives up during cooling-off; the request ends as `skipped`.
+      responses:
+        "200":
+          description: The updated request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Request" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}/caved:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    post:
+      operationId: markRequestCaved
+      tags: [requests]
+      description: The owner bought before cooling-off ended; the request ends as `caved`.
+      responses:
+        "200":
+          description: The updated request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Request" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}/decision:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    post:
+      operationId: decideRequest
+      tags: [requests]
+      description: Records the owner's final decision once cooling-off is over.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DecisionInput" }
+      responses:
+        "200":
+          description: The updated request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Request" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}/vote:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    put:
+      operationId: castVote
+      tags: [votes]
+      description: |
+        Creates or replaces the caller's vote. 403 `own_request` on one's own request;
+        409 `invalid_state` once cooling-off is over.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VoteInput" }
+      responses:
+        "200":
+          description: The caller's vote.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Vote" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}/votes:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    get:
+      operationId: listVotes
+      tags: [votes]
+      description: Visible under the same rule as the tally; otherwise 403 with code `vote_required`.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        "200":
+          description: All votes, oldest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VoteList" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/requests/{requestId}/comments:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    get:
+      operationId: listComments
+      tags: [comments]
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Comments, oldest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommentPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      operationId: createComment
+      tags: [comments]
+      description: Allowed in any status. `parentId` must be a comment on the same request.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateComment" }
+      responses:
+        "201":
+          description: The created comment.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Comment" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/follow-ups/{followUpId}/answer:
+    parameters:
+      - name: followUpId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: answerFollowUp
+      tags: [follow-ups]
+      description: |
+        `still_want_*` takes only `stillWant`; `satisfaction_30d` takes only `usageCount` and `regret`
+        (400 otherwise). 409 `not_due` before `dueAt`; 409 `already_answered`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FollowUpAnswer" }
+      responses:
+        "200":
+          description: The answered follow-up.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FollowUp" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/reports:
+    post:
+      operationId: createReport
+      tags: [safety]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateReport" }
+      responses:
+        "201":
+          description: The report was filed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Report" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/blocks:
+    get:
+      operationId: listBlocks
+      tags: [safety]
+      responses:
+        "200":
+          description: Users the caller blocked, newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BlockList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/blocks/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      operationId: blockUser
+      tags: [safety]
+      description: |
+        Idempotent. Blocked users' content is hidden from the caller and vice versa.
+        400 when blocking oneself; 404 for an unknown user.
+      responses:
+        "204": { description: Blocked. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: unblockUser
+      tags: [safety]
+      description: Idempotent.
+      responses:
+        "204": { description: Unblocked. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/uploads:
+    post:
+      operationId: createUpload
+      tags: [uploads]
+      description: Issues a one-time signed URL for uploading a request image directly to storage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateUpload" }
+      responses:
+        "201":
+          description: |
+            Upload ticket. Within 2 hours, PUT the file body to `uploadUrl` with the same
+            `Content-Type`, then reference `path` in `CreateRequest.imagePaths`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadTicket" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/push-targets:
+    post:
+      operationId: registerPushTarget
+      tags: [push]
+      description: |
+        Idempotent per token; re-registering moves the token to the caller. `webKeys` is required
+        for `web` and not allowed for `expo` (400).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterPushTarget" }
+      responses:
+        "201":
+          description: Registered.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PushTarget" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/push-config:
+    get:
+      operationId: getPushConfig
+      tags: [push]
+      security: []
+      responses:
+        "200":
+          description: What clients need to subscribe to push notifications.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PushConfig" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/push-targets/{pushTargetId}:
+    parameters:
+      - name: pushTargetId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getPushTarget
+      tags: [push]
+      description: |
+        Whether the caller's push target is still registered. 404 once the server dropped it (the
+        push service reported the token or subscription gone) or it is not the caller's; register
+        again then.
+      responses:
+        "200":
+          description: Registered.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PushTarget" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: deletePushTarget
+      tags: [push]
+      description: Idempotent. Call on sign-out.
+      responses:
+        "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles:
+    get:
+      operationId: listCircles
+      tags: [circles]
+      responses:
+        "200":
+          description: Circles the caller belongs to, by name.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      operationId: createCircle
+      tags: [circles]
+      description: The caller becomes its owner and first member. 409 `too_many_circles` past 20 circles.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CircleInput" }
+      responses:
+        "201":
+          description: The new circle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleDetail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles/{circleId}:
+    parameters:
+      - $ref: "#/components/parameters/CircleId"
+    get:
+      operationId: getCircle
+      tags: [circles]
+      description: Members only; 404 for everyone else.
+      responses:
+        "200":
+          description: The circle and its members.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      operationId: renameCircle
+      tags: [circles]
+      description: Owner only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CircleInput" }
+      responses:
+        "200":
+          description: The renamed circle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleDetail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: deleteCircle
+      tags: [circles]
+      description: Owner only. Requests posted to the circle stay, visible only to their authors.
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles/{circleId}/invite-code:
+    parameters:
+      - $ref: "#/components/parameters/CircleId"
+    post:
+      operationId: rotateCircleInviteCode
+      tags: [circles]
+      description: Owner only. The old invite link stops working.
+      responses:
+        "200":
+          description: The circle with its new invite code.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles/{circleId}/members/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/CircleId"
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: removeCircleMember
+      tags: [circles]
+      description: |
+        Members may remove themselves (leave); the owner may remove anyone else, who then cannot
+        rejoin until allowed back. The owner cannot leave (409 `owner_cannot_leave`): delete the
+        circle instead. Idempotent.
+      responses:
+        "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles/{circleId}/removed-members/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/CircleId"
+      - $ref: "#/components/parameters/UserId"
+    delete:
+      operationId: allowRemovedMemberBack
+      tags: [circles]
+      description: Owner only. The person may join again with an invite link. Idempotent.
+      responses:
+        "204": { description: Allowed back. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circle-invites/{inviteCode}:
+    parameters:
+      - $ref: "#/components/parameters/InviteCode"
+    get:
+      operationId: getCircleInvite
+      tags: [circles]
+      description: What an invite link leads to, so the user can confirm before joining.
+      responses:
+        "200":
+          description: The invitation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleInvite" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      operationId: joinCircle
+      tags: [circles]
+      description: |
+        Idempotent. 409 `circle_full` at 50 members; 409 `too_many_circles` past 20 circles; 403
+        `removed_from_circle` when the owner removed the caller.
+      responses:
+        "200":
+          description: The joined circle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CircleDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/admin/cases:
+    get:
+      operationId: listModerationCases
+      tags: [admin]
+      description: |
+        Staff only. One case per reported target with open reports, oldest first. Automated
+        moderation files reports too, after hiding what it flagged; reports from 3 people hide
+        requests, votes, and comments until a case is resolved.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of cases.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ModerationCasePage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/admin/cases/{targetType}/{targetId}/resolve:
+    parameters:
+      - name: targetType
+        in: path
+        required: true
+        schema: { $ref: "#/components/schemas/ReportTargetType" }
+      - name: targetId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: resolveModerationCase
+      tags: [admin]
+      description: |
+        Staff only. Closes every open report on the target; see `ResolveCase`. 404 when nothing
+        about the target is open; 400 when removing a user without a `note` or removing a staff
+        account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResolveCase" }
+      responses:
+        "204": { description: Resolved. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/admin/users:
+    get:
+      operationId: searchUsers
+      tags: [admin]
+      description: Staff only. At most 20 accounts, newest first.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: An email prefix, part of a display name, or a user id.
+          schema: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        "200":
+          description: Matching accounts.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUserList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/admin/users/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    get:
+      operationId: getAdminUser
+      tags: [admin]
+      description: Staff only.
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/admin/users/{userId}/suspension:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    put:
+      operationId: suspendUser
+      tags: [admin]
+      description: |
+        Staff only. Replaces the reason of an existing suspension. 400 for staff accounts. The user
+        keeps read access and can delete their account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SuspendUser" }
+      responses:
+        "200":
+          description: The suspended account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: unsuspendUser
+      tags: [admin]
+      description: Staff only. Idempotent.
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminUser" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    RequestId:
+      name: requestId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CircleId:
+      name: circleId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    InviteCode:
+      name: inviteCode
+      in: path
+      required: true
+      description: Case-insensitive.
+      schema: { type: string, minLength: 10, maxLength: 10, pattern: "^[0-9A-Za-z]{10}$" }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous page's `nextCursor`.
+      schema: { type: string, maxLength: 200 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+
+  responses:
+    BadRequest:
+      description: The request is malformed or violates a validation rule.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing, invalid, or expired access token.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: The caller may not perform this action.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: The resource does not exist or is not visible to the caller.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: The resource is not in a state that allows this action.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: A dependency is unavailable.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Too many requests; retry after `Retry-After` seconds.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: |
+            Stable machine-readable code: `invalid_request`, `unauthorized`, `forbidden`, `not_found`,
+            `own_request`, `vote_required`, `invalid_state`, `already_reported`, `not_due`,
+            `already_answered`, `reviews_required`, `circle_full`, `too_many_circles`,
+            `owner_cannot_leave`, `removed_from_circle`, `account_suspended`, `rate_limited`,
+            `internal`, `unavailable`.
+        message:
+          type: string
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    Profile:
+      type: object
+      required: [id, displayName, timezone, createdAt, isStaff, suspension]
+      properties:
+        id: { type: string, format: uuid }
+        displayName: { type: string }
+        timezone:
+          type: string
+          description: IANA time zone; follow-up notifications are sent in the user's evening.
+          example: America/New_York
+        createdAt: { type: string, format: date-time }
+        isStaff:
+          type: boolean
+          description: The caller may use the `admin` operations.
+        suspension:
+          allOf: [{ $ref: "#/components/schemas/Suspension" }]
+          nullable: true
+          description: Set while staff have suspended the account.
+
+    UpdateProfile:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        displayName: { type: string, minLength: 1, maxLength: 40 }
+        timezone: { type: string, minLength: 1, maxLength: 64 }
+
+    PublicUser:
+      type: object
+      required: [id, displayName]
+      properties:
+        id: { type: string, format: uuid }
+        displayName: { type: string }
+
+    Currency:
+      type: string
+      enum: [USD]
+
+    Category:
+      type: string
+      enum: [electronics, fashion, beauty, home, hobbies, games, food_drink, travel, subscriptions, other]
+
+    RequestVisibility:
+      type: string
+      description: |
+        `public`: listed in the feed. `unlisted`: only reachable by link.
+        `anonymous`: listed in the feed without the author.
+        `circle`: only members of the request's circle; not in the public feed.
+      enum: [public, unlisted, anonymous, circle]
+
+    PriceVisibility:
+      type: string
+      description: "`range`: other users only see a price bracket."
+      enum: [exact, range]
+
+    RequestStatus:
+      description: |
+        `cooling_off` ends exactly at `cooldownUntil`; from then on the request reads as
+        `awaiting_decision` until the owner decides. `skipped` also covers withdrawing early.
+      type: string
+      enum: [cooling_off, awaiting_decision, bought, skipped, wishlisted, caved]
+
+    Decision:
+      type: string
+      enum: [bought, skipped, wishlisted]
+
+    Verdict:
+      type: string
+      enum: [approve, reject]
+
+    UsageFrequency:
+      type: string
+      enum: [daily, weekly, monthly, rarely]
+
+    GuidedAnswers:
+      type: object
+      required: [hasAlternative, usageFrequency, costOfNotBuying, saleDriven, budgetSharePercent]
+      properties:
+        hasAlternative:
+          type: boolean
+          description: Do you already own something that does the job?
+        alternativeNote: { type: string, maxLength: 500 }
+        usageFrequency: { $ref: "#/components/schemas/UsageFrequency" }
+        costOfNotBuying:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: What concretely happens if you don't buy it?
+        saleDriven:
+          type: boolean
+          description: Do you want it mainly because it's on sale or time-limited?
+        budgetSharePercent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Share of this month's discretionary budget.
+
+    CreateRequest:
+      type: object
+      additionalProperties: false
+      required: [title, priceCents, currency, category, reason, answers]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120 }
+        url: { type: string, format: uri, maxLength: 2048 }
+        imagePaths:
+          type: array
+          maxItems: 6
+          items: { type: string, maxLength: 300 }
+          description: |
+            Paths returned by `createUpload`, or the caller's own `Request.imagePaths` to reuse
+            photos (as when re-applying).
+        priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000 }
+        currency: { $ref: "#/components/schemas/Currency" }
+        priceVisibility:
+          allOf: [{ $ref: "#/components/schemas/PriceVisibility" }]
+          default: exact
+        category: { $ref: "#/components/schemas/Category" }
+        reason: { type: string, minLength: 50, maxLength: 2000 }
+        answers: { $ref: "#/components/schemas/GuidedAnswers" }
+        visibility:
+          allOf: [{ $ref: "#/components/schemas/RequestVisibility" }]
+          default: public
+        reappliedFrom:
+          type: string
+          format: uuid
+          description: A previous `wishlisted` request of the caller's that this one re-applies for.
+        circleId:
+          type: string
+          format: uuid
+          description: Required with `visibility` `circle`, not allowed otherwise.
+        allowAiReview:
+          type: boolean
+          default: false
+          description: |
+            The requester's explicit permission to send this request's title, price, category,
+            reason, and guided answers (nothing about their account) to OpenAI so the AI reviewer
+            can weigh in. Off unless they opt in.
+
+    Price:
+      type: object
+      required: [currency, visibility, amountCents, rangeMinCents, rangeMaxCents]
+      properties:
+        currency: { $ref: "#/components/schemas/Currency" }
+        visibility: { $ref: "#/components/schemas/PriceVisibility" }
+        amountCents:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null when the price is shown as a range to someone other than the owner.
+        rangeMinCents: { type: integer, format: int64 }
+        rangeMaxCents:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null for the open-ended top bracket.
+
+    Tally:
+      type: object
+      required: [approve, reject]
+      properties:
+        approve: { type: integer }
+        reject: { type: integer }
+
+    Request:
+      type: object
+      required:
+        - id
+        - author
+        - isMine
+        - title
+        - url
+        - imageUrls
+        - imagePaths
+        - price
+        - category
+        - reason
+        - answers
+        - visibility
+        - status
+        - cooldownUntil
+        - decidedAt
+        - reappliedFrom
+        - createdAt
+        - voteCount
+        - commentCount
+        - hidden
+        - tally
+        - myVote
+        - circle
+        - aiReview
+        - allowAiReview
+      properties:
+        id: { type: string, format: uuid }
+        author:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: Null for anonymous requests unless the caller is the owner.
+        isMine: { type: boolean }
+        hidden:
+          type: boolean
+          description: Moderation hid the request; only its owner sees it.
+        title: { type: string }
+        url: { type: string, nullable: true }
+        imageUrls:
+          type: array
+          items: { type: string }
+        imagePaths:
+          type: array
+          nullable: true
+          items: { type: string }
+          description: |
+            The owner's storage paths of `imageUrls`, in order; null for everyone else. Pass them in
+            `CreateRequest.imagePaths` to reuse the photos when re-applying.
+        price: { $ref: "#/components/schemas/Price" }
+        category: { $ref: "#/components/schemas/Category" }
+        reason: { type: string }
+        answers: { $ref: "#/components/schemas/GuidedAnswers" }
+        visibility: { $ref: "#/components/schemas/RequestVisibility" }
+        status: { $ref: "#/components/schemas/RequestStatus" }
+        cooldownUntil: { type: string, format: date-time }
+        decidedAt: { type: string, format: date-time, nullable: true }
+        reappliedFrom: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+        voteCount: { type: integer }
+        commentCount: { type: integer }
+        tally:
+          allOf: [{ $ref: "#/components/schemas/Tally" }]
+          nullable: true
+          description: Null while hidden from the caller (see `getRequest`).
+        myVote:
+          allOf: [{ $ref: "#/components/schemas/Vote" }]
+          nullable: true
+        circle:
+          allOf: [{ $ref: "#/components/schemas/CircleRef" }]
+          nullable: true
+          description: The circle a `circle` request was posted to; null once that circle is deleted.
+        aiReview:
+          allOf: [{ $ref: "#/components/schemas/AiReview" }]
+          nullable: true
+          description: |
+            Null until the AI reviewer has weighed in, and while hidden under the same rule as
+            `tally`. It weighs in halfway through cooling-off on requests whose author allowed it
+            (`allowAiReview`) when fewer than 3 people have voted.
+        allowAiReview:
+          type: boolean
+          description: The author let the AI reviewer weigh in.
+
+    RequestPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Request" }
+        nextCursor: { type: string, nullable: true }
+
+    DecisionInput:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision: { $ref: "#/components/schemas/Decision" }
+
+    VoteInput:
+      type: object
+      additionalProperties: false
+      required: [verdict, reason]
+      properties:
+        verdict: { $ref: "#/components/schemas/Verdict" }
+        reason: { type: string, minLength: 1, maxLength: 1000 }
+
+    Vote:
+      type: object
+      required: [id, voter, voterAccuracy, verdict, reason, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        voter: { $ref: "#/components/schemas/PublicUser" }
+        voterAccuracy: { $ref: "#/components/schemas/ReviewerAccuracy" }
+        verdict: { $ref: "#/components/schemas/Verdict" }
+        reason: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    VoteList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Vote" }
+
+    CreateComment:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 2000 }
+        parentId: { type: string, format: uuid }
+
+    Comment:
+      type: object
+      required: [id, author, byRequester, parentId, body, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        author:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: Null when the requester comments on their own anonymous request.
+        byRequester: { type: boolean }
+        parentId: { type: string, format: uuid, nullable: true }
+        body: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    CommentPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Comment" }
+        nextCursor: { type: string, nullable: true }
+
+    FollowUpKind:
+      type: string
+      description: |
+        `still_want_7d` / `still_want_30d`: for skipped or wishlisted requests; answer `stillWant`.
+        `satisfaction_30d`: for bought or caved requests; answer `usageCount` and `regret`.
+      enum: [still_want_7d, still_want_30d, satisfaction_30d]
+
+    FollowUpAnswer:
+      type: object
+      additionalProperties: false
+      properties:
+        stillWant: { type: boolean }
+        usageCount: { type: integer, minimum: 0 }
+        regret: { type: boolean }
+
+    FollowUp:
+      type: object
+      required: [id, requestId, requestTitle, requestStatus, kind, dueAt, answeredAt, answer]
+      properties:
+        id: { type: string, format: uuid }
+        requestId: { type: string, format: uuid }
+        requestTitle: { type: string }
+        requestStatus: { $ref: "#/components/schemas/RequestStatus" }
+        kind: { $ref: "#/components/schemas/FollowUpKind" }
+        dueAt: { type: string, format: date-time }
+        answeredAt: { type: string, format: date-time, nullable: true }
+        answer:
+          allOf: [{ $ref: "#/components/schemas/FollowUpAnswer" }]
+          nullable: true
+
+    FollowUpList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FollowUp" }
+
+    Stats:
+      type: object
+      required: [currency, savedCents, spentCents, requestCounts, regretRate, votesCast, reviewAccuracy]
+      properties:
+        currency: { $ref: "#/components/schemas/Currency" }
+        savedCents:
+          type: integer
+          format: int64
+          description: Total price of requests that ended `skipped`.
+        spentCents:
+          type: integer
+          format: int64
+          description: Total price of requests that ended `bought` or `caved`.
+        requestCounts:
+          type: object
+          required: [cooling_off, awaiting_decision, bought, skipped, wishlisted, caved]
+          properties:
+            cooling_off: { type: integer }
+            awaiting_decision: { type: integer }
+            bought: { type: integer }
+            skipped: { type: integer }
+            wishlisted: { type: integer }
+            caved: { type: integer }
+        regretRate:
+          type: number
+          nullable: true
+          description: Share of answered satisfaction follow-ups that reported regret; null if none.
+        votesCast: { type: integer }
+        reviewAccuracy: { $ref: "#/components/schemas/ReviewerAccuracy" }
+
+    ReportTargetType:
+      type: string
+      enum: [request, comment, vote, user]
+
+    ReportReason:
+      type: string
+      enum: [spam, harassment, hate, sexual, self_harm, other]
+
+    CreateReport:
+      type: object
+      additionalProperties: false
+      required: [targetType, targetId, reason]
+      properties:
+        targetType: { $ref: "#/components/schemas/ReportTargetType" }
+        targetId: { type: string, format: uuid }
+        reason: { $ref: "#/components/schemas/ReportReason" }
+        details: { type: string, maxLength: 1000 }
+
+    Report:
+      type: object
+      required: [id, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+
+    BlockedUser:
+      type: object
+      required: [user, blockedAt]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        blockedAt: { type: string, format: date-time }
+
+    BlockList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/BlockedUser" }
+
+    CreateUpload:
+      type: object
+      additionalProperties: false
+      required: [contentType, byteSize]
+      properties:
+        contentType:
+          type: string
+          enum: [image/jpeg, image/png, image/webp]
+        byteSize: { type: integer, minimum: 1, maximum: 10485760 }
+
+    UploadTicket:
+      type: object
+      required: [path, uploadUrl, expiresAt]
+      properties:
+        path: { type: string }
+        uploadUrl: { type: string }
+        expiresAt: { type: string, format: date-time }
+
+    RegisterPushTarget:
+      type: object
+      additionalProperties: false
+      required: [kind, token]
+      properties:
+        kind:
+          type: string
+          enum: [expo, web]
+        token:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: Expo push token, or the Web Push subscription endpoint.
+        webKeys:
+          type: object
+          description: Required when `kind` is `web`.
+          additionalProperties: false
+          required: [p256dh, auth]
+          properties:
+            p256dh: { type: string, maxLength: 200 }
+            auth: { type: string, maxLength: 100 }
+
+    PushTarget:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+
+    PushConfig:
+      type: object
+      required: [webVapidPublicKey]
+      properties:
+        webVapidPublicKey:
+          type: string
+          nullable: true
+          description: VAPID application server key for `PushManager.subscribe`; null when the server has Web Push off.
+
+    ReviewerAccuracy:
+      type: object
+      description: How a reviewer's resolved votes turned out (see the API description).
+      required: [resolved, correct]
+      properties:
+        resolved: { type: integer }
+        correct: { type: integer }
+
+    AiReview:
+      type: object
+      description: Written by an AI model, not a person; never counted in `tally`.
+      required: [verdict, reason, createdAt]
+      properties:
+        verdict: { $ref: "#/components/schemas/Verdict" }
+        reason: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    PostingAllowance:
+      type: object
+      required: [canPostPublicly, reviewsRequired, reviewsDone, reviewable]
+      properties:
+        canPostPublicly: { type: boolean }
+        reviewsRequired:
+          type: integer
+          description: 0 before the caller's first public request, then 2.
+        reviewsDone:
+          type: integer
+          description: Qualifying votes so far, at most `reviewsRequired`.
+        reviewable:
+          type: integer
+          description: Feed requests the caller has not voted on yet.
+
+    CircleRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+
+    CircleInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+
+    CircleRole:
+      type: string
+      enum: [owner, member]
+
+    Circle:
+      type: object
+      required: [id, name, role, memberCount, inviteCode, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        role: { $ref: "#/components/schemas/CircleRole" }
+        memberCount: { type: integer }
+        inviteCode:
+          type: string
+          description: Any member may share `https://<web origin>/join/{inviteCode}`.
+        createdAt: { type: string, format: date-time }
+
+    CircleMember:
+      type: object
+      required: [user, role, joinedAt]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        role: { $ref: "#/components/schemas/CircleRole" }
+        joinedAt: { type: string, format: date-time }
+
+    CircleDetail:
+      allOf:
+        - $ref: "#/components/schemas/Circle"
+        - type: object
+          required: [members, removedMembers]
+          properties:
+            members:
+              type: array
+              description: Owner first, then by join time.
+              items: { $ref: "#/components/schemas/CircleMember" }
+            removedMembers:
+              type: array
+              description: |
+                Owner only (empty for members): people the owner removed, newest first. They cannot
+                rejoin until the owner allows them back.
+              items: { $ref: "#/components/schemas/RemovedMember" }
+
+    CircleList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Circle" }
+
+    CircleInvite:
+      type: object
+      required: [circleId, circleName, ownerName, memberCount, alreadyMember, removed]
+      properties:
+        circleId: { type: string, format: uuid }
+        circleName: { type: string }
+        ownerName: { type: string }
+        memberCount: { type: integer }
+        alreadyMember: { type: boolean }
+        removed:
+          type: boolean
+          description: The owner removed the caller; joining answers 403 `removed_from_circle`.
+
+    RemovedMember:
+      type: object
+      required: [user, removedAt]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        removedAt: { type: string, format: date-time }
+
+    Suspension:
+      type: object
+      required: [reason, suspendedAt]
+      properties:
+        reason: { type: string }
+        suspendedAt: { type: string, format: date-time }
+
+    SuspendUser:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Shown to the suspended user.
+
+    AdminUser:
+      type: object
+      required:
+        - id
+        - email
+        - displayName
+        - createdAt
+        - isStaff
+        - suspension
+        - requestCount
+        - voteCount
+        - commentCount
+        - openReportCount
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, nullable: true }
+        displayName: { type: string }
+        createdAt: { type: string, format: date-time }
+        isStaff: { type: boolean }
+        suspension:
+          allOf: [{ $ref: "#/components/schemas/Suspension" }]
+          nullable: true
+        requestCount: { type: integer }
+        voteCount: { type: integer }
+        commentCount: { type: integer }
+        openReportCount:
+          type: integer
+          description: Open reports about the user or anything they wrote.
+
+    AdminUserList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminUser" }
+
+    CaseReport:
+      type: object
+      required: [reason, details, reporter, createdAt]
+      properties:
+        reason: { $ref: "#/components/schemas/ReportReason" }
+        details: { type: string, nullable: true }
+        reporter:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: Null for automated moderation, which hid the content when it filed the report.
+        createdAt: { type: string, format: date-time }
+
+    ModerationContent:
+      type: object
+      required: [author, authorSuspended, requestId, title, text, verdict, imageUrls, createdAt]
+      properties:
+        author: { $ref: "#/components/schemas/PublicUser" }
+        authorSuspended: { type: boolean }
+        requestId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The request reported, or the one a reported vote or comment is on; null for users.
+        title:
+          type: string
+          nullable: true
+          description: A reported request's title.
+        text:
+          type: string
+          description: |
+            What the author wrote: a request's reason, answers, and link; a comment's body; a
+            vote's reason; a user's display name.
+        verdict:
+          allOf: [{ $ref: "#/components/schemas/Verdict" }]
+          nullable: true
+          description: A reported vote's verdict.
+        imageUrls:
+          type: array
+          items: { type: string }
+          description: A reported request's photos.
+        createdAt:
+          type: string
+          format: date-time
+          description: When it was written; for users, when the account was created.
+
+    ModerationCase:
+      type: object
+      required: [targetType, targetId, openedAt, hidden, content, reports]
+      properties:
+        targetType: { $ref: "#/components/schemas/ReportTargetType" }
+        targetId: { type: string, format: uuid }
+        openedAt:
+          type: string
+          format: date-time
+          description: When the oldest open report was filed.
+        hidden:
+          type: boolean
+          description: |
+            Others cannot see the content now (moderation hid it or its author is suspended);
+            for a reported user, whether they are suspended.
+        content:
+          allOf: [{ $ref: "#/components/schemas/ModerationContent" }]
+          nullable: true
+          description: |
+            Null when the target was deleted while the page was built; deleting something closes
+            its reports.
+        reports:
+          type: array
+          description: The open reports, newest first.
+          items: { $ref: "#/components/schemas/CaseReport" }
+
+    ModerationCasePage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ModerationCase" }
+        nextCursor: { type: string, nullable: true }
+
+    ResolveCase:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [allow, remove]
+          description: |
+            `allow`: the content stays or becomes visible; the reports are dismissed. `remove`: the
+            content is hidden from everyone but its author, or a reported user is suspended; the
+            reports are actioned.
+        note:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: The suspension reason shown to the user; required to `remove` a user.
