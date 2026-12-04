@@ -525,8 +525,9 @@ paths:
       responses:
         "201":
           description: |
-            Upload ticket. Within 2 hours, PUT the file body to `uploadUrl` with the same
-            `Content-Type`, then reference `path` in `CreateRequest.imagePaths`.
+            Upload ticket. Within 2 hours, PUT the file body to `uploadUrl` with the same `Content-Type`
+            and a body of exactly `byteSize` bytes (both are signed), then reference `path` in
+            `CreateRequest.imagePaths`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UploadTicket" }
