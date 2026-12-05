@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  title: Cart Court API
+  title: CartCourt API
   version: 0.1.0
   description: |
     Ask before you buy. A user files a purchase request with their reasons; other users
