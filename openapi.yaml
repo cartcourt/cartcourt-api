@@ -85,7 +85,6 @@ paths:
       description: |
         Changes the profile and settings. `avatarPath` takes a path from `createUpload` with
         purpose `avatar` (the client crops it square, 256 px); `null` removes the photo.
-        409 `handle_taken` when another account has the handle.
       requestBody:
         required: true
         content:
@@ -100,7 +99,6 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
     delete:
       operationId: deleteMe
@@ -632,7 +630,7 @@ paths:
       tags: [search]
       description: |
         Case-insensitive matches, at most 20 of each kind: petitions the caller may see (title
-        and reason), people (name and handle; not the caller, team accounts, or across a block),
+        and reason), people (by name; not the caller, team accounts, or across a block),
         and circles the caller is an active member of. Signed out, only public petitions and people.
       security:
         - {}
@@ -1076,7 +1074,7 @@ paths:
         - name: q
           in: query
           required: true
-          description: An email prefix, part of a display name or handle, or a user id.
+          description: An email prefix, part of a display name, or a user id.
           schema: { type: string, minLength: 1, maxLength: 100 }
       responses:
         "200":
@@ -1247,9 +1245,9 @@ components:
           description: |
             Stable machine-readable code: `invalid_request`, `unauthorized`, `sign_in_required`,
             `forbidden`, `not_found`, `own_petition`, `invalid_state`, `locked`,
-            `no_extensions_left`, `already_reported`, `already_member`, `handle_taken`,
-            `invite_expired`, `circle_full`, `too_many_circles`, `account_suspended`,
-            `unfurl_failed`, `rate_limited`, `internal`, `unavailable`.
+            `no_extensions_left`, `already_reported`, `already_member`, `invite_expired`,
+            `circle_full`, `too_many_circles`, `account_suspended`, `unfurl_failed`,
+            `rate_limited`, `internal`, `unavailable`.
         message:
           type: string
 
@@ -1263,13 +1261,10 @@ components:
 
     PublicUser:
       type: object
-      required: [id, displayName, handle, avatarUrl, expertise, isTeam]
+      required: [id, displayName, avatarUrl, expertise, isTeam]
       properties:
         id: { type: string, format: uuid }
         displayName: { type: string }
-        handle:
-          type: string
-          description: Shown as `@handle`.
         avatarUrl:
           type: string
           nullable: true
@@ -1339,7 +1334,6 @@ components:
       required:
         - id
         - displayName
-        - handle
         - avatarUrl
         - avatarPath
         - expertise
@@ -1352,7 +1346,6 @@ components:
       properties:
         id: { type: string, format: uuid }
         displayName: { type: string }
-        handle: { type: string }
         avatarUrl: { type: string, nullable: true }
         avatarPath: { type: string, nullable: true }
         expertise: { type: string, nullable: true }
@@ -1380,7 +1373,6 @@ components:
       minProperties: 1
       properties:
         displayName: { type: string, minLength: 1, maxLength: 40 }
-        handle: { type: string, pattern: "^[a-z0-9._]{3,30}$" }
         expertise:
           type: string
           nullable: true
@@ -2179,7 +2171,6 @@ components:
         - id
         - email
         - displayName
-        - handle
         - createdAt
         - isStaff
         - suspension
@@ -2190,7 +2181,6 @@ components:
         id: { type: string, format: uuid }
         email: { type: string, nullable: true }
         displayName: { type: string }
-        handle: { type: string }
         createdAt: { type: string, format: date-time }
         isStaff: { type: boolean }
         suspension:
@@ -2241,7 +2231,7 @@ components:
           type: string
           description: |
             What the author wrote: a petition's reason and link; a vote's reason and tags; a user's
-            display name, handle, and expertise.
+            display name and expertise.
         side:
           allOf: [{ $ref: "#/components/schemas/Side" }]
           nullable: true
