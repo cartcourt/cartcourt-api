@@ -1,37 +1,37 @@
 openapi: 3.0.3
 info:
-  title: CartCourt API
-  version: 0.1.0
+  title: Cartcourt API
+  version: 1.0.0
   description: |
-    Ask before you buy. A user files a purchase request with their reasons; other users
-    approve or reject it during a mandatory cooling-off period whose length scales with the
-    price; the requester then records what they actually did, and follow-ups ask later
-    whether they still want it or regret buying it.
+    Think it over, together. A petitioner brings a purchase before the court; everyone allowed
+    to see it votes Grant or Reconsider for 3 days. The first voter holds the Throne and breaks
+    ties. When voting closes the court rules, and the petitioner says whether they bought it.
 
     Authentication: Supabase Auth access tokens (`Authorization: Bearer <jwt>`).
-    Money is in integer cents.
 
-    Push notifications (Expo push for the mobile app, Web Push for the PWA) carry a title, a
-    body, and `data.path`: the in-app route to open, one of `/r/{requestId}` (cooling-off ended,
-    new votes or comments on your request, the AI reviewer weighed in, a circle member asks for a
-    review) or `/follow-ups` (a check-in is due). Web Push payloads are JSON
-    `{"title", "body", "path"}`. Web and mobile share these routes, so
-    `https://<web origin>/r/{requestId}` links open the app when it is installed; circle invites
-    are shared as `https://<web origin>/join/{inviteCode}`.
+    Money: `priceCents` and `amountCents` are integer hundredths of the currency unit in every
+    currency, JPY included (¥5,000 is `500000`).
 
-    Reviewer accuracy: a vote is resolved once the requester answers the check-in that shows
-    whether buying was right: `satisfaction_30d` for `bought`/`caved` (right unless they regret
-    it), otherwise `still_want_30d`, or `still_want_7d` until that is answered (right if they
-    still want it). An `approve` vote is correct when buying was right; a `reject` vote when it
-    was not.
+    Push notifications (Expo push for the mobile app, Web Push for the web app) carry a title, a
+    body, and `data.path`: the in-app route to open, one of `/p/{petitionId}`,
+    `/circles/{circleId}`, `/circles/{circleId}/settings` (join requests), or `/activity`. Web
+    Push payloads are JSON `{"title", "body", "path"}`. Web and mobile share these routes, so
+    `https://<web origin>/p/{petitionId}` links open the app when it is installed; circle invites
+    are shared as `https://<web origin>/join/{inviteCode}`. Sharing a petition URL does not
+    grant access to it.
+
+    Rules (design/v1/RULES.md): a petition is open while `now < closesAt` and it was not ended early;
+    `closesAt` starts at posting + 3 days and each of at most 2 extensions adds 3 days. The Throne
+    is the vote with the earliest `firstAt`; changing sides keeps `firstAt`. The ruling is the
+    side with more votes, the Throne's side on a tie, and `none` without votes. Withdrawing a
+    petition deletes it with its votes for everyone.
 
     Accounts and limits: staff can suspend an account (`Profile.suspension`). A suspended
     account can still read, manage push targets, and delete itself; any other change answers
-    403 `account_suspended`, and others stop seeing its requests, votes, and comments. Any
-    operation may answer 429 `rate_limited` with `Retry-After` (seconds) when the caller, or a
-    signed-out client's IP address, sends too many requests. The `admin` operations are for
-    staff (`Profile.isStaff`, granted with `cartcourt staff add <email>`); others get 403
-    `forbidden`.
+    403 `account_suspended`, and others stop seeing its petitions and votes. Any operation may
+    answer 429 `rate_limited` with `Retry-After` (seconds) when the caller, or a signed-out
+    client's IP address, sends too many requests. The `admin` operations are for staff
+    (`Profile.isStaff`, granted with `cartcourt staff add <email>`); others get 403 `forbidden`.
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -40,15 +40,15 @@ tags:
   - name: system
   - name: profile
   - name: account
-  - name: requests
+  - name: petitions
   - name: votes
-  - name: comments
-  - name: follow-ups
-  - name: stats
+  - name: activity
+  - name: circles
+  - name: people
+  - name: search
   - name: safety
   - name: uploads
   - name: push
-  - name: circles
   - name: admin
 
 paths:
@@ -70,7 +70,7 @@ paths:
     get:
       operationId: getMe
       tags: [profile]
-      description: Returns the caller's profile, creating it on first call.
+      description: Returns the caller's profile and settings, creating them on first call.
       responses:
         "200":
           description: The caller's profile.
@@ -82,6 +82,10 @@ paths:
     patch:
       operationId: updateMe
       tags: [profile]
+      description: |
+        Changes the profile and settings. `avatarPath` takes a path from `createUpload` with
+        purpose `avatar` (the client crops it square, 256 px); `null` removes the photo.
+        409 `handle_taken` when another account has the handle.
       requestBody:
         required: true
         content:
@@ -96,232 +100,248 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
     delete:
       operationId: deleteMe
       tags: [account]
-      description: Permanently deletes the account and all data it owns.
+      description: |
+        Permanently deletes the account and all data it owns: petitions, votes, photos, and the
+        circles it owns.
       responses:
         "204": { description: Account deleted. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/me/requests:
+  /v1/me/petitions:
     get:
-      operationId: listMyRequests
-      tags: [requests]
+      operationId: listMyPetitions
+      tags: [petitions]
+      description: The caller's petitions (including ones moderation hid), newest posted first.
       parameters:
-        - name: status
-          in: query
-          schema: { $ref: "#/components/schemas/RequestStatus" }
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
         "200":
-          description: The caller's requests (including moderated ones), newest first.
+          description: A page of petitions.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/RequestPage" }
+              schema: { $ref: "#/components/schemas/PetitionPage" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/me/follow-ups:
+  /v1/me/totals:
     get:
-      operationId: listMyFollowUps
-      tags: [follow-ups]
+      operationId: getMyTotals
+      tags: [petitions]
       description: |
-        Deciding a request schedules check-ins, each due at 7 pm in the user's time zone:
-        `skipped` and `wishlisted` get `still_want_7d` and `still_want_30d` (7 and 30 days later);
-        `bought` and `caved` get `satisfaction_30d`. A push notification goes out when one is due.
-      parameters:
-        - name: pending
-          in: query
-          description: "`true`: due and unanswered (the to-do list). `false`: all, including upcoming and answered."
-          schema: { type: boolean, default: true }
+        Saved (outcome `skipped`) and Good buys (outcome `bought`) per currency, and the current
+        month in the caller's time zone, counted by outcome date. Lists start with
+        `primaryCurrency`, then by amount, largest first.
       responses:
         "200":
-          description: The caller's follow-ups, soonest due first.
+          description: The caller's totals.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/FollowUpList" }
+              schema: { $ref: "#/components/schemas/Totals" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/me/stats:
+  /v1/me/people:
     get:
-      operationId: getMyStats
-      tags: [stats]
+      operationId: listMyPeople
+      tags: [people]
+      description: |
+        People the caller can invite to an invited-only petition: active members of the caller's
+        circles and people the caller follows, by name. Blocked users in either direction are left out.
       responses:
         "200":
-          description: Lifetime stats for the caller.
+          description: The people.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Stats" }
+              schema: { $ref: "#/components/schemas/PersonList" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/feed:
     get:
       operationId: listFeed
-      tags: [requests]
+      tags: [petitions]
       description: |
-        Requests still cooling off, closest deadline first; never the caller's own. Without
-        `circleId`: `public` and `anonymous` requests, browsable signed out. With `circleId`: that
-        circle's requests, for its members only (404 otherwise). Signed-in callers do not see
-        requests from users they blocked or who blocked them.
+        Open petitions first, newest posted first; then closed ones, most recently closed first.
+        `public`: public petitions, the caller's included; browsable signed out. `circles`:
+        petitions in circles where the caller is an active member. `invited`: invited-only
+        petitions the caller was invited to. `mine`: the caller's own, any visibility. Every tab
+        but `public` needs a signed-in caller (401). Petitions by users the caller muted are left
+        out of every tab; blocked users in either direction are never shown.
       security:
         - {}
         - bearerAuth: []
       parameters:
-        - name: circleId
+        - name: tab
           in: query
-          schema: { type: string, format: uuid }
+          schema:
+            allOf: [{ $ref: "#/components/schemas/FeedTab" }]
+            default: public
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
         "200":
-          description: A page of requests.
+          description: A page of petitions.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/RequestPage" }
+              schema: { $ref: "#/components/schemas/PetitionPage" }
         "400": { $ref: "#/components/responses/BadRequest" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/requests:
+  /v1/petitions:
     post:
-      operationId: createRequest
-      tags: [requests]
+      operationId: createPetition
+      tags: [petitions]
       description: |
-        The server sets the cooling-off deadline from the price. Posting `public` or `anonymous`
-        needs a posting allowance (see `getPostingAllowance`), else 403 `reviews_required`.
-        `circle` needs the `circleId` of a circle the caller belongs to.
+        Presents a petition; voting opens now and closes in 3 days. `circle` needs the `circleId`
+        of a circle the caller is an active member of; `invited` needs `inviteeIds` (people the
+        caller may invite, see `listMyPeople`). Circle members and invitees are notified.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/CreateRequest" }
+            schema: { $ref: "#/components/schemas/CreatePetition" }
       responses:
         "201":
-          description: The created request.
+          description: The new petition.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Request" }
+              schema: { $ref: "#/components/schemas/Petition" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/me/posting-allowance:
-    get:
-      operationId: getPostingAllowance
-      tags: [requests]
-      description: |
-        Review before you ask: after a first free one, each `public` or `anonymous` request needs
-        `reviewsRequired` votes on other people's requests cast since the caller's previous
-        such request. The requirement is waived while there are not enough requests to review.
-        Circle and unlisted requests are always allowed.
-      responses:
-        "200":
-          description: Whether the caller may post to the feed now.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/PostingAllowance" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "429": { $ref: "#/components/responses/RateLimited" }
-
-  /v1/requests/{requestId}:
+  /v1/petitions/{petitionId}:
     parameters:
-      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/PetitionId"
     get:
-      operationId: getRequest
-      tags: [requests]
+      operationId: getPetition
+      tags: [petitions]
       description: |
-        Readable by anyone with the link. The vote tally is hidden until the caller has voted,
-        unless the caller owns the request or the cooling-off period is over. Requests hidden by
-        moderation, by a suspended author, or by a user in a block relationship with the caller,
-        are 404 to all but the owner.
+        Visible to its petitioner always; otherwise `public` to everyone, `circle` to active
+        members of its circle, `invited` to its invitees, never across a block, and not while
+        moderation hid it or its author is suspended (404). The URL never grants access.
       security:
         - {}
         - bearerAuth: []
       responses:
         "200":
-          description: The request.
+          description: The petition.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Request" }
+              schema: { $ref: "#/components/schemas/Petition" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
-    delete:
-      operationId: deleteRequest
-      tags: [requests]
+    patch:
+      operationId: updatePetition
+      tags: [petitions]
       description: |
-        Owner only (404 otherwise). Deletes the request with its votes, comments, check-ins, and
-        photos; photos another of the caller's requests still uses are kept.
-      responses:
-        "204": { description: Deleted. }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "429": { $ref: "#/components/responses/RateLimited" }
-
-  /v1/requests/{requestId}/withdraw:
-    parameters:
-      - $ref: "#/components/parameters/RequestId"
-    post:
-      operationId: withdrawRequest
-      tags: [requests]
-      description: The owner gives up during cooling-off; the request ends as `skipped`.
-      responses:
-        "200":
-          description: The updated request.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Request" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
-        "429": { $ref: "#/components/responses/RateLimited" }
-
-  /v1/requests/{requestId}/caved:
-    parameters:
-      - $ref: "#/components/parameters/RequestId"
-    post:
-      operationId: markRequestCaved
-      tags: [requests]
-      description: The owner bought before cooling-off ended; the request ends as `caved`.
-      responses:
-        "200":
-          description: The updated request.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Request" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
-        "429": { $ref: "#/components/responses/RateLimited" }
-
-  /v1/requests/{requestId}/decision:
-    parameters:
-      - $ref: "#/components/parameters/RequestId"
-    post:
-      operationId: decideRequest
-      tags: [requests]
-      description: Records the owner's final decision once cooling-off is over.
+        Petitioner only (404 otherwise). Only while open (409 `invalid_state`) and before the
+        first vote (409 `locked`). Visibility and voting time never change.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/DecisionInput" }
+            schema: { $ref: "#/components/schemas/UpdatePetition" }
       responses:
         "200":
-          description: The updated request.
+          description: The updated petition.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Request" }
+              schema: { $ref: "#/components/schemas/Petition" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: withdrawPetition
+      tags: [petitions]
+      description: |
+        Withdraw: petitioner only (404 otherwise), while open (409 `invalid_state`). The
+        petition, its votes, reasons, and photos are deleted for everyone; it cannot be undone.
+      responses:
+        "204": { description: Withdrawn. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/petitions/{petitionId}/end:
+    parameters:
+      - $ref: "#/components/parameters/PetitionId"
+    post:
+      operationId: endPetition
+      tags: [petitions]
+      description: |
+        End now: petitioner only (404 otherwise), while open (409 `invalid_state`). Voting closes
+        immediately and the court rules on the votes so far; it cannot be undone.
+      responses:
+        "200":
+          description: The closed petition with its ruling.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Petition" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/petitions/{petitionId}/extend:
+    parameters:
+      - $ref: "#/components/parameters/PetitionId"
+    post:
+      operationId: extendPetition
+      tags: [petitions]
+      description: |
+        Extend 3 days: petitioner only (404 otherwise), while open (409 `invalid_state`), at most
+        twice (409 `no_extensions_left`). Adds 3 days to `closesAt`; voting never runs past 9 days.
+      responses:
+        "200":
+          description: The petition with its new closing time.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Petition" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/petitions/{petitionId}/outcome:
+    parameters:
+      - $ref: "#/components/parameters/PetitionId"
+    put:
+      operationId: setPetitionOutcome
+      tags: [petitions]
+      description: |
+        "Did you buy it?": petitioner only (404 otherwise), once voting closed (409
+        `invalid_state`). `bought` counts in Good buys, `skipped` in Saved; `unanswered` takes the
+        answer back. The answer can change any time.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OutcomeInput" }
+      responses:
+        "200":
+          description: The updated petition.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Petition" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -329,15 +349,17 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/requests/{requestId}/vote:
+  /v1/petitions/{petitionId}/vote:
     parameters:
-      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/PetitionId"
     put:
       operationId: castVote
       tags: [votes]
       description: |
-        Creates or replaces the caller's vote. 403 `own_request` on one's own request;
-        409 `invalid_state` once cooling-off is over.
+        Casts or changes the caller's vote; one per person per petition. The vote counts at once;
+        `reason` and `tags` are optional and replace the previous ones. Changing sides keeps
+        `firstAt`, so the Throne never moves. 403 `own_petition` for the petitioner; 409
+        `invalid_state` once voting closed; 404 when the caller cannot see the petition.
       requestBody:
         required: true
         content:
@@ -356,102 +378,103 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/requests/{requestId}/votes:
+  /v1/petitions/{petitionId}/votes:
     parameters:
-      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/PetitionId"
     get:
       operationId: listVotes
       tags: [votes]
-      description: Visible under the same rule as the tally; otherwise 403 with code `vote_required`.
+      description: |
+        The court: every vote the caller may see, most recently cast or changed first. Votes by
+        users in a block relationship with the caller, by suspended users, or hidden by
+        moderation are left out (the tally still counts them).
       security:
         - {}
         - bearerAuth: []
       responses:
         "200":
-          description: All votes, oldest first.
+          description: The votes.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/VoteList" }
-        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/requests/{requestId}/comments:
-    parameters:
-      - $ref: "#/components/parameters/RequestId"
+  /v1/unfurl:
     get:
-      operationId: listComments
-      tags: [comments]
-      security:
-        - {}
-        - bearerAuth: []
+      operationId: unfurlLink
+      tags: [petitions]
+      description: |
+        Reads a product page for the draft form: schema.org Product JSON-LD, then Open Graph and
+        product meta tags, then microdata and the page title. Only http(s) URLs on public
+        addresses are fetched (every DNS answer and redirect is checked); pages are capped at
+        1.5 MB and 8 seconds; results are cached for 10 minutes. The product photo is copied into
+        the caller's storage, so `image.path` can go in `imagePaths`. 400 for a URL that is not
+        http(s); 502 `unfurl_failed` when the page cannot be read.
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+      responses:
+        "200":
+          description: What the page says; any field may be missing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductInfo" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/BadGateway" }
+
+  /v1/activity:
+    get:
+      operationId: listActivity
+      tags: [activity]
+      description: Votes, rulings, reminders, Thrones, and invitations for the caller, newest first.
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
         "200":
-          description: Comments, oldest first.
+          description: A page of activity.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/CommentPage" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "429": { $ref: "#/components/responses/RateLimited" }
-    post:
-      operationId: createComment
-      tags: [comments]
-      description: Allowed in any status. `parentId` must be a comment on the same request.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/CreateComment" }
-      responses:
-        "201":
-          description: The created comment.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Comment" }
+              schema: { $ref: "#/components/schemas/ActivityPage" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/follow-ups/{followUpId}/answer:
-    parameters:
-      - name: followUpId
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
-    post:
-      operationId: answerFollowUp
-      tags: [follow-ups]
-      description: |
-        `still_want_*` takes only `stillWant`; `satisfaction_30d` takes only `usageCount` and `regret`
-        (400 otherwise). 409 `not_due` before `dueAt`; 409 `already_answered`.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/FollowUpAnswer" }
+  /v1/activity/unread-count:
+    get:
+      operationId: getUnreadActivityCount
+      tags: [activity]
+      description: For the dot on Activity in the navigation.
       responses:
         "200":
-          description: The answered follow-up.
+          description: Items newer than the last "Mark all read".
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/FollowUp" }
-        "400": { $ref: "#/components/responses/BadRequest" }
+              schema: { $ref: "#/components/schemas/UnreadCount" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/activity/read:
+    post:
+      operationId: markActivityRead
+      tags: [activity]
+      description: Mark all read.
+      responses:
+        "204": { description: Everything up to now is read. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/reports:
     post:
       operationId: createReport
       tags: [safety]
+      description: Anonymous to the reported user. 409 `already_reported` for a repeat report.
       requestBody:
         required: true
         content:
@@ -485,15 +508,13 @@ paths:
 
   /v1/blocks/{userId}:
     parameters:
-      - name: userId
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
+      - $ref: "#/components/parameters/UserId"
     put:
       operationId: blockUser
       tags: [safety]
       description: |
-        Idempotent. Blocked users' content is hidden from the caller and vice versa.
+        Idempotent. Neither user sees the other's petitions or votes, neither can invite the
+        other to a circle, and the caller stops following them. The blocked user is not told.
         400 when blocking oneself; 404 for an unknown user.
       responses:
         "204": { description: Blocked. }
@@ -512,11 +533,133 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
+  /v1/mutes/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    put:
+      operationId: muteUser
+      tags: [safety]
+      description: |
+        Idempotent. Hides the user's petitions from the caller's feed only; they are not told.
+        400 when muting oneself; 404 for an unknown user.
+      responses:
+        "204": { description: Muted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: unmuteUser
+      tags: [safety]
+      description: Idempotent.
+      responses:
+        "204": { description: Unmuted. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/follows/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    put:
+      operationId: followUser
+      tags: [people]
+      description: Idempotent. 400 when following oneself; 404 for an unknown user or across a block.
+      responses:
+        "204": { description: Following. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: unfollowUser
+      tags: [people]
+      description: Idempotent.
+      responses:
+        "204": { description: Not following. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    get:
+      operationId: getUserProfile
+      tags: [people]
+      description: Another person's profile. 404 for unknown and suspended users, and across a block the other user made.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserProfile" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{userId}/petitions:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    get:
+      operationId: listUserPetitions
+      tags: [people]
+      description: The user's public petitions, newest posted first. Same visibility as `getUserProfile`.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of petitions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PetitionPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/search:
+    get:
+      operationId: search
+      tags: [search]
+      description: |
+        Case-insensitive matches, at most 20 of each kind: petitions the caller may see (title
+        and reason), people (name and handle; not the caller, team accounts, or across a block),
+        and circles the caller is an active member of. Signed out, only public petitions and people.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 100 }
+        - name: type
+          in: query
+          schema:
+            allOf: [{ $ref: "#/components/schemas/SearchType" }]
+            default: all
+      responses:
+        "200":
+          description: The matches; kinds not asked for are empty.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SearchResults" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
   /v1/uploads:
     post:
       operationId: createUpload
       tags: [uploads]
-      description: Issues a one-time signed URL for uploading a request image directly to storage.
+      description: Issues a one-time signed URL for uploading a petition photo or an avatar directly to storage.
       requestBody:
         required: true
         content:
@@ -527,7 +670,7 @@ paths:
           description: |
             Upload ticket. Within 2 hours, PUT the file body to `uploadUrl` with the same `Content-Type`
             and a body of exactly `byteSize` bytes (both are signed), then reference `path` in
-            `CreateRequest.imagePaths`.
+            `CreatePetition.imagePaths` or `UpdateProfile.avatarPath`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UploadTicket" }
@@ -608,7 +751,7 @@ paths:
       tags: [circles]
       responses:
         "200":
-          description: Circles the caller belongs to, by name.
+          description: Circles the caller is an active member of, by name.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CircleList" }
@@ -617,7 +760,9 @@ paths:
     post:
       operationId: createCircle
       tags: [circles]
-      description: The caller becomes its owner and first member. 409 `too_many_circles` past 20 circles.
+      description: |
+        The caller becomes its owner and first member. "Approve new members" starts on; the
+        invite link starts on and expires in 7 days. 409 `too_many_circles` past 20 circles.
       requestBody:
         required: true
         content:
@@ -641,7 +786,7 @@ paths:
     get:
       operationId: getCircle
       tags: [circles]
-      description: Members only; 404 for everyone else.
+      description: Active members only; 404 for everyone else.
       responses:
         "200":
           description: The circle and its members.
@@ -652,17 +797,19 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
     patch:
-      operationId: renameCircle
+      operationId: updateCircle
       tags: [circles]
-      description: Owner only.
+      description: |
+        Owner only (403; 404 for non-members). Turning the invite link on, or on again, makes it
+        valid for 7 days from now.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/CircleInput" }
+            schema: { $ref: "#/components/schemas/UpdateCircle" }
       responses:
         "200":
-          description: The renamed circle.
+          description: The updated circle.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CircleDetail" }
@@ -674,7 +821,9 @@ paths:
     delete:
       operationId: deleteCircle
       tags: [circles]
-      description: Owner only. Requests posted to the circle stay, visible only to their authors.
+      description: |
+        Owner only (403; 404 for non-members). The circle and its invite link are gone for
+        everyone; petitions posted to it stay with their petitioners, visible only to them.
       responses:
         "204": { description: Deleted. }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -682,19 +831,94 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/circles/{circleId}/invite-code:
+  /v1/circles/{circleId}/petitions:
+    parameters:
+      - $ref: "#/components/parameters/CircleId"
+    get:
+      operationId: listCirclePetitions
+      tags: [circles]
+      description: |
+        Active members only (404 otherwise). `voting`: open petitions, newest posted first.
+        `decided`: closed ones, most recently closed first.
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum: [voting, decided]
+            default: voting
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of petitions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PetitionPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles/{circleId}/invitations:
     parameters:
       - $ref: "#/components/parameters/CircleId"
     post:
-      operationId: rotateCircleInviteCode
+      operationId: inviteToCircle
       tags: [circles]
-      description: Owner only. The old invite link stops working.
+      description: |
+        Any active member may invite someone by account; it shows in their Activity with Join and
+        Not now. 404 for non-members, unknown users, and across a block; 409 `already_member`.
+        Idempotent while an invitation is pending.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InviteToCircle" }
       responses:
-        "200":
-          description: The circle with its new invite code.
+        "201":
+          description: The invitation.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/CircleDetail" }
+              schema: { $ref: "#/components/schemas/CircleInvitation" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circle-invitations/{invitationId}/accept:
+    parameters:
+      - $ref: "#/components/parameters/InvitationId"
+    post:
+      operationId: acceptCircleInvitation
+      tags: [circles]
+      description: |
+        The invitee joins: as a member when the owner sent it or the circle does not approve new
+        members, otherwise as a pending request. 404 unless the caller is the invitee of a pending
+        invitation; 409 `circle_full` / `too_many_circles`.
+      responses:
+        "200":
+          description: Where the caller stands now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circle-invitations/{invitationId}/decline:
+    parameters:
+      - $ref: "#/components/parameters/InvitationId"
+    post:
+      operationId: declineCircleInvitation
+      tags: [circles]
+      description: Not now. 404 unless the caller is the invitee of a pending invitation.
+      responses:
+        "204": { description: Declined. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -703,35 +927,48 @@ paths:
   /v1/circles/{circleId}/members/{userId}:
     parameters:
       - $ref: "#/components/parameters/CircleId"
-      - name: userId
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
+      - $ref: "#/components/parameters/UserId"
     delete:
       operationId: removeCircleMember
       tags: [circles]
       description: |
-        Members may remove themselves (leave); the owner may remove anyone else, who then cannot
-        rejoin until allowed back. The owner cannot leave (409 `owner_cannot_leave`): delete the
-        circle instead. Idempotent.
+        Members may remove themselves (leave); the owner may remove anyone else (403 for others).
+        When the owner leaves, the longest-standing member becomes the owner; the last member
+        leaving deletes the circle. Removed members can rejoin with an invite. Idempotent; 404
+        for non-members.
       responses:
         "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/circles/{circleId}/members/{userId}/approve:
+    parameters:
+      - $ref: "#/components/parameters/CircleId"
+      - $ref: "#/components/parameters/UserId"
+    post:
+      operationId: approveCircleMember
+      tags: [circles]
+      description: Owner only (403; 404 for non-members). 404 unless the user has a pending request; 409 `circle_full`.
+      responses:
+        "204": { description: The user is a member now. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
-  /v1/circles/{circleId}/removed-members/{userId}:
+  /v1/circles/{circleId}/members/{userId}/decline:
     parameters:
       - $ref: "#/components/parameters/CircleId"
       - $ref: "#/components/parameters/UserId"
-    delete:
-      operationId: allowRemovedMemberBack
+    post:
+      operationId: declineCircleMember
       tags: [circles]
-      description: Owner only. The person may join again with an invite link. Idempotent.
+      description: Owner only (403; 404 for non-members). Idempotent.
       responses:
-        "204": { description: Allowed back. }
+        "204": { description: The request is gone. }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -743,28 +980,34 @@ paths:
     get:
       operationId: getCircleInvite
       tags: [circles]
-      description: What an invite link leads to, so the user can confirm before joining.
+      description: |
+        What an invite link leads to, shown before signing in. 404 `invite_expired` when the link
+        is off or expired; `not_found` for unknown codes.
+      security:
+        - {}
+        - bearerAuth: []
       responses:
         "200":
           description: The invitation.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CircleInvite" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
     post:
       operationId: joinCircle
       tags: [circles]
       description: |
-        Idempotent. 409 `circle_full` at 50 members; 409 `too_many_circles` past 20 circles; 403
-        `removed_from_circle` when the owner removed the caller.
+        Joins as a member, or as a pending request when the circle approves new members (the
+        owner is told). Idempotent. 404 `invite_expired` / `not_found` as for `getCircleInvite`;
+        409 `circle_full` at 50 members; 409 `too_many_circles` past 20 circles; 404 across a
+        block with the owner.
       responses:
         "200":
-          description: The joined circle.
+          description: Where the caller stands now.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/CircleDetail" }
+              schema: { $ref: "#/components/schemas/JoinResult" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -778,7 +1021,7 @@ paths:
       description: |
         Staff only. One case per reported target with open reports, oldest first. Automated
         moderation files reports too, after hiding what it flagged; reports from 3 people hide
-        requests, votes, and comments until a case is resolved.
+        petitions and votes until a case is resolved.
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
@@ -832,7 +1075,7 @@ paths:
         - name: q
           in: query
           required: true
-          description: An email prefix, part of a display name, or a user id.
+          description: An email prefix, part of a display name or handle, or a user id.
           schema: { type: string, minLength: 1, maxLength: 100 }
       responses:
         "200":
@@ -911,13 +1154,18 @@ components:
       bearerFormat: JWT
 
   parameters:
-    RequestId:
-      name: requestId
+    PetitionId:
+      name: petitionId
       in: path
       required: true
       schema: { type: string, format: uuid }
     CircleId:
       name: circleId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    InvitationId:
+      name: invitationId
       in: path
       required: true
       schema: { type: string, format: uuid }
@@ -968,6 +1216,11 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    BadGateway:
+      description: A page or service outside Cartcourt could not be read.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     Unavailable:
       description: A dependency is unavailable.
       content:
@@ -991,11 +1244,11 @@ components:
         code:
           type: string
           description: |
-            Stable machine-readable code: `invalid_request`, `unauthorized`, `forbidden`, `not_found`,
-            `own_request`, `vote_required`, `invalid_state`, `already_reported`, `not_due`,
-            `already_answered`, `reviews_required`, `circle_full`, `too_many_circles`,
-            `owner_cannot_leave`, `removed_from_circle`, `account_suspended`, `rate_limited`,
-            `internal`, `unavailable`.
+            Stable machine-readable code: `invalid_request`, `unauthorized`, `sign_in_required`,
+            `forbidden`, `not_found`, `own_petition`, `invalid_state`, `locked`,
+            `no_extensions_left`, `already_reported`, `already_member`, `handle_taken`,
+            `invite_expired`, `circle_full`, `too_many_circles`, `account_suspended`,
+            `unfurl_failed`, `rate_limited`, `internal`, `unavailable`.
         message:
           type: string
 
@@ -1007,24 +1260,118 @@ components:
           type: string
           enum: [ok]
 
-    Profile:
+    PublicUser:
       type: object
-      required: [id, displayName, timezone, createdAt, isStaff, suspension]
+      required: [id, displayName, handle, avatarUrl, expertise, isTeam]
       properties:
         id: { type: string, format: uuid }
         displayName: { type: string }
+        handle:
+          type: string
+          description: Shown as `@handle`.
+        avatarUrl:
+          type: string
+          nullable: true
+          description: A square photo shown inside the O; null shows the initial instead.
+        expertise:
+          type: string
+          nullable: true
+          description: Shown next to the user's votes, e.g. "Audio engineer".
+        isTeam:
+          type: boolean
+          description: The Cartcourt Team account that posts starter petitions.
+
+    Appearance:
+      type: string
+      enum: [system, light, dark]
+
+    NotificationPrefs:
+      type: object
+      required: [results, closingSoon, newVotesDigest, throne, invites, outcomeReminders]
+      properties:
+        results:
+          type: boolean
+          description: The ruling on my petitions. Default on.
+        closingSoon:
+          type: boolean
+          description: 12 hours before voting closes on my petitions. Default on.
+        newVotesDigest:
+          type: boolean
+          description: A daily summary of new votes on my petitions. Default off.
+        throne:
+          type: boolean
+          description: When I take the Throne by voting first. Default on.
+        invites:
+          type: boolean
+          description: Circle invites, join requests for my circles, and petitions I'm invited to judge. Default on.
+        outcomeReminders:
+          type: boolean
+          description: Ask "Did you buy it?" again 7 days after voting closes if unanswered. Default on.
+
+    NotificationPrefsUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        results: { type: boolean }
+        closingSoon: { type: boolean }
+        newVotesDigest: { type: boolean }
+        throne: { type: boolean }
+        invites: { type: boolean }
+        outcomeReminders: { type: boolean }
+
+    Settings:
+      type: object
+      required: [appearance, defaultVisibility, showNameOnVotes, notifications]
+      properties:
+        appearance: { $ref: "#/components/schemas/Appearance" }
+        defaultVisibility:
+          allOf: [{ $ref: "#/components/schemas/Visibility" }]
+          description: Preselected when drafting; `public` unless the user changed it.
+        showNameOnVotes:
+          type: boolean
+          description: Off shows the user as "A member of the court" with an anonymous avatar on their votes.
+        notifications: { $ref: "#/components/schemas/NotificationPrefs" }
+
+    Profile:
+      type: object
+      required:
+        - id
+        - displayName
+        - handle
+        - avatarUrl
+        - avatarPath
+        - expertise
+        - timezone
+        - createdAt
+        - isStaff
+        - isTeam
+        - suspension
+        - settings
+      properties:
+        id: { type: string, format: uuid }
+        displayName: { type: string }
+        handle: { type: string }
+        avatarUrl: { type: string, nullable: true }
+        avatarPath: { type: string, nullable: true }
+        expertise: { type: string, nullable: true }
         timezone:
           type: string
-          description: IANA time zone; follow-up notifications are sent in the user's evening.
+          description: IANA time zone; monthly totals and the daily summary use it.
           example: America/New_York
-        createdAt: { type: string, format: date-time }
+        createdAt:
+          type: string
+          format: date-time
+          description: '"In the court since".'
         isStaff:
           type: boolean
           description: The caller may use the `admin` operations.
+        isTeam: { type: boolean }
         suspension:
           allOf: [{ $ref: "#/components/schemas/Suspension" }]
           nullable: true
           description: Set while staff have suspended the account.
+        settings: { $ref: "#/components/schemas/Settings" }
 
     UpdateProfile:
       type: object
@@ -1032,184 +1379,192 @@ components:
       minProperties: 1
       properties:
         displayName: { type: string, minLength: 1, maxLength: 40 }
+        handle: { type: string, pattern: "^[a-z0-9._]{3,30}$" }
+        expertise:
+          type: string
+          nullable: true
+          maxLength: 60
+          description: Empty or null removes it.
+          x-go-type: nullable.Nullable[string]
+          x-go-type-import: { path: github.com/oapi-codegen/nullable }
+          x-go-type-skip-optional-pointer: true
         timezone: { type: string, minLength: 1, maxLength: 64 }
-
-    PublicUser:
-      type: object
-      required: [id, displayName]
-      properties:
-        id: { type: string, format: uuid }
-        displayName: { type: string }
+        avatarPath:
+          type: string
+          nullable: true
+          maxLength: 300
+          x-go-type: nullable.Nullable[string]
+          x-go-type-import: { path: github.com/oapi-codegen/nullable }
+          x-go-type-skip-optional-pointer: true
+        appearance: { $ref: "#/components/schemas/Appearance" }
+        defaultVisibility: { $ref: "#/components/schemas/Visibility" }
+        showNameOnVotes: { type: boolean }
+        notifications: { $ref: "#/components/schemas/NotificationPrefsUpdate" }
 
     Currency:
       type: string
-      enum: [USD]
+      enum: [USD, EUR, GBP, CAD, AUD, JPY, CNY, HKD]
 
     Category:
       type: string
-      enum: [electronics, fashion, beauty, home, hobbies, games, food_drink, travel, subscriptions, other]
+      description: |
+        `tech` Tech & gadgets, `clothes` Clothes & shoes, `home` Home & kitchen, `beauty` Beauty &
+        self-care, `trips` Trips & experiences, `subscriptions` Subscriptions & apps, `other`
+        Anything else. Each has its own suggested vote tags (design/STYLE-GUIDE.md).
+      enum: [tech, clothes, home, beauty, trips, subscriptions, other]
 
-    RequestVisibility:
+    Visibility:
       type: string
       description: |
-        `public`: listed in the feed. `unlisted`: only reachable by link.
-        `anonymous`: listed in the feed without the author.
-        `circle`: only members of the request's circle; not in the public feed.
-      enum: [public, unlisted, anonymous, circle]
+        Who may judge it. `public`: the public court, everyone. `circle`: active members of one
+        circle. `invited`: the people the petitioner invited.
+      enum: [public, circle, invited]
 
-    PriceVisibility:
+    PetitionStatus:
       type: string
-      description: "`range`: other users only see a price bracket."
-      enum: [exact, range]
+      enum: [voting, closed]
 
-    RequestStatus:
-      description: |
-        `cooling_off` ends exactly at `cooldownUntil`; from then on the request reads as
-        `awaiting_decision` until the owner decides. `skipped` also covers withdrawing early.
+    Side:
       type: string
-      enum: [cooling_off, awaiting_decision, bought, skipped, wishlisted, caved]
+      enum: [grant, reconsider]
 
-    Decision:
+    Ruling:
       type: string
-      enum: [bought, skipped, wishlisted]
+      enum: [granted, reconsider, none]
 
-    Verdict:
+    Outcome:
       type: string
-      enum: [approve, reject]
+      enum: [bought, skipped, unanswered]
 
-    UsageFrequency:
+    FeedTab:
       type: string
-      enum: [daily, weekly, monthly, rarely]
+      enum: [public, circles, invited, mine]
 
-    GuidedAnswers:
-      type: object
-      required: [hasAlternative, usageFrequency, costOfNotBuying, saleDriven, budgetSharePercent]
-      properties:
-        hasAlternative:
-          type: boolean
-          description: Do you already own something that does the job?
-        alternativeNote: { type: string, maxLength: 500 }
-        usageFrequency: { $ref: "#/components/schemas/UsageFrequency" }
-        costOfNotBuying:
-          type: string
-          minLength: 1
-          maxLength: 500
-          description: What concretely happens if you don't buy it?
-        saleDriven:
-          type: boolean
-          description: Do you want it mainly because it's on sale or time-limited?
-        budgetSharePercent:
-          type: integer
-          minimum: 0
-          maximum: 100
-          description: Share of this month's discretionary budget.
-
-    CreateRequest:
+    CreatePetition:
       type: object
       additionalProperties: false
-      required: [title, priceCents, currency, category, reason, answers]
+      required: [title, priceCents, currency, category, reason]
       properties:
-        title: { type: string, minLength: 1, maxLength: 120 }
-        url: { type: string, format: uri, maxLength: 2048 }
+        title: { type: string, minLength: 1, maxLength: 80 }
+        priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000000 }
+        currency: { $ref: "#/components/schemas/Currency" }
+        category: { $ref: "#/components/schemas/Category" }
+        reason: { type: string, minLength: 1, maxLength: 300 }
+        link: { type: string, format: uri, maxLength: 2048 }
         imagePaths:
           type: array
-          maxItems: 6
+          maxItems: 3
           items: { type: string, maxLength: 300 }
-          description: |
-            Paths returned by `createUpload`, or the caller's own `Request.imagePaths` to reuse
-            photos (as when re-applying).
-        priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000 }
-        currency: { $ref: "#/components/schemas/Currency" }
-        priceVisibility:
-          allOf: [{ $ref: "#/components/schemas/PriceVisibility" }]
-          default: exact
-        category: { $ref: "#/components/schemas/Category" }
-        reason: { type: string, minLength: 50, maxLength: 2000 }
-        answers: { $ref: "#/components/schemas/GuidedAnswers" }
+          description: Paths from `createUpload` (purpose `petition`) or `unfurlLink`, in order.
         visibility:
-          allOf: [{ $ref: "#/components/schemas/RequestVisibility" }]
-          default: public
-        reappliedFrom:
-          type: string
-          format: uuid
-          description: A previous `wishlisted` request of the caller's that this one re-applies for.
+          allOf: [{ $ref: "#/components/schemas/Visibility" }]
+          description: Defaults to the petitioner's setting. Circle or invited petitions still need an audience.
         circleId:
           type: string
           format: uuid
           description: Required with `visibility` `circle`, not allowed otherwise.
-        allowAiReview:
-          type: boolean
-          default: false
-          description: |
-            The requester's explicit permission to send this request's title, price, category,
-            reason, and guided answers (nothing about their account) to OpenAI so the AI reviewer
-            can weigh in. Off unless they opt in.
+        inviteeIds:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: { type: string, format: uuid }
+          description: Required with `visibility` `invited`, not allowed otherwise.
 
-    Price:
+    UpdatePetition:
       type: object
-      required: [currency, visibility, amountCents, rangeMinCents, rangeMaxCents]
+      additionalProperties: false
+      minProperties: 1
       properties:
+        title: { type: string, minLength: 1, maxLength: 80 }
+        priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000000 }
         currency: { $ref: "#/components/schemas/Currency" }
-        visibility: { $ref: "#/components/schemas/PriceVisibility" }
-        amountCents:
-          type: integer
-          format: int64
-          nullable: true
-          description: Null when the price is shown as a range to someone other than the owner.
-        rangeMinCents: { type: integer, format: int64 }
-        rangeMaxCents:
-          type: integer
-          format: int64
-          nullable: true
-          description: Null for the open-ended top bracket.
+        category: { $ref: "#/components/schemas/Category" }
+        reason: { type: string, minLength: 1, maxLength: 300 }
+        imagePaths:
+          type: array
+          maxItems: 3
+          items: { type: string, maxLength: 300 }
+          description: The full new list; photos left out are deleted.
+
+    OutcomeInput:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: { $ref: "#/components/schemas/Outcome" }
 
     Tally:
       type: object
-      required: [approve, reject]
+      required: [grant, reconsider]
       properties:
-        approve: { type: integer }
-        reject: { type: integer }
+        grant: { type: integer }
+        reconsider: { type: integer }
 
-    Request:
+    Throne:
+      type: object
+      required: [voter, isMine, side]
+      properties:
+        voter:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: Null when the holder hides their name on votes ("A member of the court").
+        isMine: { type: boolean }
+        side: { $ref: "#/components/schemas/Side" }
+
+    CircleRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+
+    Petition:
       type: object
       required:
         - id
         - author
         - isMine
+        - isStarter
+        - hidden
         - title
-        - url
-        - imageUrls
-        - imagePaths
-        - price
+        - priceCents
+        - currency
         - category
         - reason
-        - answers
+        - link
+        - imageUrls
+        - imagePaths
         - visibility
-        - status
-        - cooldownUntil
-        - decidedAt
-        - reappliedFrom
-        - createdAt
-        - voteCount
-        - commentCount
-        - hidden
-        - tally
-        - myVote
         - circle
-        - aiReview
-        - allowAiReview
+        - invitees
+        - status
+        - postedAt
+        - closesAt
+        - closedAt
+        - endedEarly
+        - extensionsUsed
+        - tally
+        - throne
+        - ruling
+        - outcome
+        - outcomeAt
+        - myVote
       properties:
         id: { type: string, format: uuid }
-        author:
-          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
-          nullable: true
-          description: Null for anonymous requests unless the caller is the owner.
+        author: { $ref: "#/components/schemas/PublicUser" }
         isMine: { type: boolean }
+        isStarter:
+          type: boolean
+          description: A Cartcourt Team starter petition ("Starter petition · Public court").
         hidden:
           type: boolean
-          description: Moderation hid the request; only its owner sees it.
+          description: Moderation hid it; only its petitioner sees it.
         title: { type: string }
-        url: { type: string, nullable: true }
+        priceCents: { type: integer, format: int64 }
+        currency: { $ref: "#/components/schemas/Currency" }
+        category: { $ref: "#/components/schemas/Category" }
+        reason: { type: string }
+        link: { type: string, nullable: true }
         imageUrls:
           type: array
           items: { type: string }
@@ -1217,77 +1572,97 @@ components:
           type: array
           nullable: true
           items: { type: string }
-          description: |
-            The owner's storage paths of `imageUrls`, in order; null for everyone else. Pass them in
-            `CreateRequest.imagePaths` to reuse the photos when re-applying.
-        price: { $ref: "#/components/schemas/Price" }
-        category: { $ref: "#/components/schemas/Category" }
-        reason: { type: string }
-        answers: { $ref: "#/components/schemas/GuidedAnswers" }
-        visibility: { $ref: "#/components/schemas/RequestVisibility" }
-        status: { $ref: "#/components/schemas/RequestStatus" }
-        cooldownUntil: { type: string, format: date-time }
-        decidedAt: { type: string, format: date-time, nullable: true }
-        reappliedFrom: { type: string, format: uuid, nullable: true }
-        createdAt: { type: string, format: date-time }
-        voteCount: { type: integer }
-        commentCount: { type: integer }
-        tally:
-          allOf: [{ $ref: "#/components/schemas/Tally" }]
-          nullable: true
-          description: Null while hidden from the caller (see `getRequest`).
-        myVote:
-          allOf: [{ $ref: "#/components/schemas/Vote" }]
-          nullable: true
+          description: The petitioner's storage paths of `imageUrls`, in order; null for everyone else.
+        visibility: { $ref: "#/components/schemas/Visibility" }
         circle:
           allOf: [{ $ref: "#/components/schemas/CircleRef" }]
           nullable: true
-          description: The circle a `circle` request was posted to; null once that circle is deleted.
-        aiReview:
-          allOf: [{ $ref: "#/components/schemas/AiReview" }]
+          description: The circle of a `circle` petition; null once that circle is deleted.
+        invitees:
+          type: array
           nullable: true
-          description: |
-            Null until the AI reviewer has weighed in, and while hidden under the same rule as
-            `tally`. It weighs in halfway through cooling-off on requests whose author allowed it
-            (`allowAiReview`) when fewer than 3 people have voted.
-        allowAiReview:
-          type: boolean
-          description: The author let the AI reviewer weigh in.
+          items: { $ref: "#/components/schemas/PublicUser" }
+          description: The people invited to an `invited` petition; null for others and for everyone but the petitioner.
+        status: { $ref: "#/components/schemas/PetitionStatus" }
+        postedAt: { type: string, format: date-time }
+        closesAt:
+          type: string
+          format: date-time
+          description: The scheduled close, including extensions.
+        closedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: When voting closed (early, or at `closesAt`); null while voting.
+        endedEarly: { type: boolean }
+        extensionsUsed: { type: integer, minimum: 0, maximum: 2 }
+        tally: { $ref: "#/components/schemas/Tally" }
+        throne:
+          allOf: [{ $ref: "#/components/schemas/Throne" }]
+          nullable: true
+          description: The earliest vote; null without votes.
+        ruling:
+          allOf: [{ $ref: "#/components/schemas/Ruling" }]
+          nullable: true
+          description: Null while voting.
+        outcome:
+          allOf: [{ $ref: "#/components/schemas/Outcome" }]
+          nullable: true
+          description: The petitioner's answer to "Did you buy it?"; null for everyone else.
+        outcomeAt:
+          type: string
+          format: date-time
+          nullable: true
+        myVote:
+          allOf: [{ $ref: "#/components/schemas/Vote" }]
+          nullable: true
 
-    RequestPage:
+    PetitionPage:
       type: object
       required: [items, nextCursor]
       properties:
         items:
           type: array
-          items: { $ref: "#/components/schemas/Request" }
+          items: { $ref: "#/components/schemas/Petition" }
         nextCursor: { type: string, nullable: true }
-
-    DecisionInput:
-      type: object
-      additionalProperties: false
-      required: [decision]
-      properties:
-        decision: { $ref: "#/components/schemas/Decision" }
 
     VoteInput:
       type: object
       additionalProperties: false
-      required: [verdict, reason]
+      required: [side]
       properties:
-        verdict: { $ref: "#/components/schemas/Verdict" }
-        reason: { type: string, minLength: 1, maxLength: 1000 }
+        side: { $ref: "#/components/schemas/Side" }
+        reason:
+          type: string
+          maxLength: 280
+        tags:
+          type: array
+          maxItems: 5
+          items: { type: string, minLength: 1, maxLength: 40 }
+          description: Suggested tags the voter picked, shown as `#tag`.
 
     Vote:
       type: object
-      required: [id, voter, voterAccuracy, verdict, reason, createdAt, updatedAt]
+      required: [id, voter, isMine, isThrone, side, reason, tags, firstAt, updatedAt]
       properties:
         id: { type: string, format: uuid }
-        voter: { $ref: "#/components/schemas/PublicUser" }
-        voterAccuracy: { $ref: "#/components/schemas/ReviewerAccuracy" }
-        verdict: { $ref: "#/components/schemas/Verdict" }
-        reason: { type: string }
-        createdAt: { type: string, format: date-time }
+        voter:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: Null when the voter hides their name on votes, unless it is the caller.
+        isMine: { type: boolean }
+        isThrone: { type: boolean }
+        side: { $ref: "#/components/schemas/Side" }
+        reason:
+          type: string
+          description: Empty when none.
+        tags:
+          type: array
+          items: { type: string }
+        firstAt:
+          type: string
+          format: date-time
+          description: When the vote was first cast; kept when changing sides.
         updatedAt: { type: string, format: date-time }
 
     VoteList:
@@ -1298,119 +1673,174 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Vote" }
 
-    CreateComment:
+    StoredImage:
       type: object
-      additionalProperties: false
-      required: [body]
+      required: [path, url]
       properties:
-        body: { type: string, minLength: 1, maxLength: 2000 }
-        parentId: { type: string, format: uuid }
+        path: { type: string }
+        url: { type: string }
 
-    Comment:
+    ProductInfo:
       type: object
-      required: [id, author, byRequester, parentId, body, createdAt]
+      required: [title, priceCents, currency, image, site]
+      properties:
+        title: { type: string, nullable: true }
+        priceCents:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null when the page shows no price or a currency Cartcourt does not support.
+        currency:
+          allOf: [{ $ref: "#/components/schemas/Currency" }]
+          nullable: true
+        image:
+          allOf: [{ $ref: "#/components/schemas/StoredImage" }]
+          nullable: true
+          description: The product photo, already copied into the caller's storage.
+        site:
+          type: string
+          description: The page's host name without `www.`.
+
+    MoneyTotal:
+      type: object
+      required: [currency, amountCents, count]
+      properties:
+        currency: { $ref: "#/components/schemas/Currency" }
+        amountCents: { type: integer, format: int64 }
+        count: { type: integer }
+
+    MonthTotals:
+      type: object
+      required: [start, bought, saved, petitionCount]
+      properties:
+        start:
+          type: string
+          format: date-time
+          description: The first moment of the current month in the caller's time zone.
+        bought:
+          type: array
+          items: { $ref: "#/components/schemas/MoneyTotal" }
+        saved:
+          type: array
+          items: { $ref: "#/components/schemas/MoneyTotal" }
+        petitionCount:
+          type: integer
+          description: Petitions posted this month.
+
+    Totals:
+      type: object
+      required: [primaryCurrency, saved, goodBuys, month]
+      properties:
+        primaryCurrency:
+          allOf: [{ $ref: "#/components/schemas/Currency" }]
+          description: The currency of most of the caller's answered petitions; USD when none.
+        saved:
+          type: array
+          items: { $ref: "#/components/schemas/MoneyTotal" }
+        goodBuys:
+          type: array
+          items: { $ref: "#/components/schemas/MoneyTotal" }
+        month: { $ref: "#/components/schemas/MonthTotals" }
+
+    ActivityKind:
+      type: string
+      description: |
+        `vote`: `actor` voted `side` on the caller's `petition`, with `reason`. `ruling`: the court
+        ruled on the caller's `petition` (`ruling`, `tally`). `closing_soon`: 12 hours left on the
+        caller's `petition`. `outcome_reminder`: "Did you buy it?" again, 7 days after the ruling.
+        `throne`: the caller voted first on `petition`. `petition_invite`: `actor` asked the caller
+        to judge `petition`. `circle_invite`: `actor` invited the caller to `circle`
+        (`invitation`). `join_request`: `actor` asks to join the caller's `circle`.
+      enum: [vote, ruling, closing_soon, outcome_reminder, throne, petition_invite, circle_invite, join_request]
+
+    ActivityPetition:
+      type: object
+      description: The petition as it is now, for the item's inline actions.
+      required: [id, title, author, status, closesAt, voteCount, extensionsUsed, outcome, myVoteSide]
       properties:
         id: { type: string, format: uuid }
-        author:
+        title: { type: string }
+        author: { $ref: "#/components/schemas/PublicUser" }
+        status: { $ref: "#/components/schemas/PetitionStatus" }
+        closesAt: { type: string, format: date-time }
+        voteCount: { type: integer }
+        extensionsUsed: { type: integer }
+        outcome:
+          allOf: [{ $ref: "#/components/schemas/Outcome" }]
+          nullable: true
+          description: Set for the caller's own petitions.
+        myVoteSide:
+          allOf: [{ $ref: "#/components/schemas/Side" }]
+          nullable: true
+
+    ActivityItem:
+      type: object
+      required: [id, kind, createdAt, unread, actor, petition, circle, side, reason, tally, ruling, invitation]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { $ref: "#/components/schemas/ActivityKind" }
+        createdAt: { type: string, format: date-time }
+        unread: { type: boolean }
+        actor:
           allOf: [{ $ref: "#/components/schemas/PublicUser" }]
           nullable: true
-          description: Null when the requester comments on their own anonymous request.
-        byRequester: { type: boolean }
-        parentId: { type: string, format: uuid, nullable: true }
-        body: { type: string }
-        createdAt: { type: string, format: date-time }
+          description: Null when there is none, or a voter hides their name ("A member of the court").
+        petition:
+          allOf: [{ $ref: "#/components/schemas/ActivityPetition" }]
+          nullable: true
+        circle:
+          allOf: [{ $ref: "#/components/schemas/CircleRef" }]
+          nullable: true
+        side:
+          allOf: [{ $ref: "#/components/schemas/Side" }]
+          nullable: true
+        reason: { type: string, nullable: true }
+        tally:
+          allOf: [{ $ref: "#/components/schemas/Tally" }]
+          nullable: true
+        ruling:
+          allOf: [{ $ref: "#/components/schemas/Ruling" }]
+          nullable: true
+        invitation:
+          allOf: [{ $ref: "#/components/schemas/CircleInvitation" }]
+          nullable: true
 
-    CommentPage:
+    ActivityPage:
       type: object
       required: [items, nextCursor]
       properties:
         items:
           type: array
-          items: { $ref: "#/components/schemas/Comment" }
+          items: { $ref: "#/components/schemas/ActivityItem" }
         nextCursor: { type: string, nullable: true }
 
-    FollowUpKind:
-      type: string
-      description: |
-        `still_want_7d` / `still_want_30d`: for skipped or wishlisted requests; answer `stillWant`.
-        `satisfaction_30d`: for bought or caved requests; answer `usageCount` and `regret`.
-      enum: [still_want_7d, still_want_30d, satisfaction_30d]
-
-    FollowUpAnswer:
+    UnreadCount:
       type: object
-      additionalProperties: false
+      required: [count]
       properties:
-        stillWant: { type: boolean }
-        usageCount: { type: integer, minimum: 0 }
-        regret: { type: boolean }
-
-    FollowUp:
-      type: object
-      required: [id, requestId, requestTitle, requestStatus, kind, dueAt, answeredAt, answer]
-      properties:
-        id: { type: string, format: uuid }
-        requestId: { type: string, format: uuid }
-        requestTitle: { type: string }
-        requestStatus: { $ref: "#/components/schemas/RequestStatus" }
-        kind: { $ref: "#/components/schemas/FollowUpKind" }
-        dueAt: { type: string, format: date-time }
-        answeredAt: { type: string, format: date-time, nullable: true }
-        answer:
-          allOf: [{ $ref: "#/components/schemas/FollowUpAnswer" }]
-          nullable: true
-
-    FollowUpList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items: { $ref: "#/components/schemas/FollowUp" }
-
-    Stats:
-      type: object
-      required: [currency, savedCents, spentCents, requestCounts, regretRate, votesCast, reviewAccuracy]
-      properties:
-        currency: { $ref: "#/components/schemas/Currency" }
-        savedCents:
-          type: integer
-          format: int64
-          description: Total price of requests that ended `skipped`.
-        spentCents:
-          type: integer
-          format: int64
-          description: Total price of requests that ended `bought` or `caved`.
-        requestCounts:
-          type: object
-          required: [cooling_off, awaiting_decision, bought, skipped, wishlisted, caved]
-          properties:
-            cooling_off: { type: integer }
-            awaiting_decision: { type: integer }
-            bought: { type: integer }
-            skipped: { type: integer }
-            wishlisted: { type: integer }
-            caved: { type: integer }
-        regretRate:
-          type: number
-          nullable: true
-          description: Share of answered satisfaction follow-ups that reported regret; null if none.
-        votesCast: { type: integer }
-        reviewAccuracy: { $ref: "#/components/schemas/ReviewerAccuracy" }
+        count: { type: integer }
 
     ReportTargetType:
       type: string
-      enum: [request, comment, vote, user]
+      description: "`vote` reports come only from automated moderation."
+      enum: [petition, vote, user]
 
     ReportReason:
       type: string
-      enum: [spam, harassment, hate, sexual, self_harm, other]
+      description: |
+        `spam_or_scam` Spam or a scam, `advertising` Advertising or selling, `harassment_or_hate`
+        Harassment or hate, `not_a_real_purchase` Not a real purchase, `inappropriate_profile_photo`
+        Inappropriate profile photo (users only), `something_else` Something else.
+      enum: [spam_or_scam, advertising, harassment_or_hate, not_a_real_purchase, inappropriate_profile_photo, something_else]
 
     CreateReport:
       type: object
       additionalProperties: false
       required: [targetType, targetId, reason]
       properties:
-        targetType: { $ref: "#/components/schemas/ReportTargetType" }
+        targetType:
+          type: string
+          enum: [petition, user]
         targetId: { type: string, format: uuid }
         reason: { $ref: "#/components/schemas/ReportReason" }
         details: { type: string, maxLength: 1000 }
@@ -1437,6 +1867,80 @@ components:
           type: array
           items: { $ref: "#/components/schemas/BlockedUser" }
 
+    UserStats:
+      type: object
+      required: [petitions, granted, thronesHeld]
+      properties:
+        petitions:
+          type: integer
+          description: All their petitions, whoever may see them.
+        granted: { type: integer }
+        thronesHeld: { type: integer }
+
+    UserProfile:
+      type: object
+      required: [user, memberSince, stats, following, muted, blocked, sharedCircle]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        memberSince: { type: string, format: date-time }
+        stats: { $ref: "#/components/schemas/UserStats" }
+        following: { type: boolean }
+        muted: { type: boolean }
+        blocked:
+          type: boolean
+          description: The caller blocked this user.
+        sharedCircle:
+          allOf: [{ $ref: "#/components/schemas/CircleRef" }]
+          nullable: true
+          description: A circle both are active members of ("in Roommates with you").
+
+    Person:
+      type: object
+      required: [user, circles, following]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        circles:
+          type: array
+          items: { $ref: "#/components/schemas/CircleRef" }
+          description: The caller's circles this person is in.
+        following: { type: boolean }
+
+    PersonList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Person" }
+
+    SearchType:
+      type: string
+      enum: [all, petitions, people, circles]
+
+    PersonResult:
+      type: object
+      required: [user, following, petitionCount]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        following: { type: boolean }
+        petitionCount:
+          type: integer
+          description: Their petitions the caller may see.
+
+    SearchResults:
+      type: object
+      required: [petitions, people, circles]
+      properties:
+        petitions:
+          type: array
+          items: { $ref: "#/components/schemas/Petition" }
+        people:
+          type: array
+          items: { $ref: "#/components/schemas/PersonResult" }
+        circles:
+          type: array
+          items: { $ref: "#/components/schemas/Circle" }
+
     CreateUpload:
       type: object
       additionalProperties: false
@@ -1446,6 +1950,10 @@ components:
           type: string
           enum: [image/jpeg, image/png, image/webp]
         byteSize: { type: integer, minimum: 1, maximum: 10485760 }
+        purpose:
+          type: string
+          enum: [petition, avatar]
+          default: petition
 
     UploadTicket:
       type: object
@@ -1492,45 +2000,6 @@ components:
           nullable: true
           description: VAPID application server key for `PushManager.subscribe`; null when the server has Web Push off.
 
-    ReviewerAccuracy:
-      type: object
-      description: How a reviewer's resolved votes turned out (see the API description).
-      required: [resolved, correct]
-      properties:
-        resolved: { type: integer }
-        correct: { type: integer }
-
-    AiReview:
-      type: object
-      description: Written by an AI model, not a person; never counted in `tally`.
-      required: [verdict, reason, createdAt]
-      properties:
-        verdict: { $ref: "#/components/schemas/Verdict" }
-        reason: { type: string }
-        createdAt: { type: string, format: date-time }
-
-    PostingAllowance:
-      type: object
-      required: [canPostPublicly, reviewsRequired, reviewsDone, reviewable]
-      properties:
-        canPostPublicly: { type: boolean }
-        reviewsRequired:
-          type: integer
-          description: 0 before the caller's first public request, then 2.
-        reviewsDone:
-          type: integer
-          description: Qualifying votes so far, at most `reviewsRequired`.
-        reviewable:
-          type: integer
-          description: Feed requests the caller has not voted on yet.
-
-    CircleRef:
-      type: object
-      required: [id, name]
-      properties:
-        id: { type: string, format: uuid }
-        name: { type: string }
-
     CircleInput:
       type: object
       additionalProperties: false
@@ -1538,47 +2007,96 @@ components:
       properties:
         name: { type: string, minLength: 1, maxLength: 60 }
 
+    UpdateCircle:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        approveNewMembers: { type: boolean }
+        inviteLinkEnabled: { type: boolean }
+
     CircleRole:
       type: string
       enum: [owner, member]
 
+    LatestPetition:
+      type: object
+      required: [id, title, author]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        author: { $ref: "#/components/schemas/PublicUser" }
+
     Circle:
       type: object
-      required: [id, name, role, memberCount, inviteCode, createdAt]
+      required: [id, name, role, memberCount, votingCount, membersPreview, latest, createdAt]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
         role: { $ref: "#/components/schemas/CircleRole" }
         memberCount: { type: integer }
-        inviteCode:
-          type: string
-          description: Any member may share `https://<web origin>/join/{inviteCode}`.
+        votingCount:
+          type: integer
+          description: Open petitions in the circle.
+        membersPreview:
+          type: array
+          description: Up to 5 active members, owner first.
+          items: { $ref: "#/components/schemas/PublicUser" }
+        latest:
+          allOf: [{ $ref: "#/components/schemas/LatestPetition" }]
+          nullable: true
+          description: The newest petition posted to the circle.
         createdAt: { type: string, format: date-time }
 
     CircleMember:
       type: object
-      required: [user, role, joinedAt]
+      required: [user, role, joinedAt, voteCount]
       properties:
         user: { $ref: "#/components/schemas/PublicUser" }
         role: { $ref: "#/components/schemas/CircleRole" }
         joinedAt: { type: string, format: date-time }
+        voteCount:
+          type: integer
+          description: Votes on the circle's petitions.
+
+    PendingMember:
+      type: object
+      required: [user, requestedAt]
+      properties:
+        user: { $ref: "#/components/schemas/PublicUser" }
+        requestedAt: { type: string, format: date-time }
+
+    InviteLink:
+      type: object
+      required: [code, enabled, expiresAt]
+      properties:
+        code:
+          type: string
+          description: Shared as `https://<web origin>/join/{code}`.
+        enabled: { type: boolean }
+        expiresAt: { type: string, format: date-time }
 
     CircleDetail:
       allOf:
         - $ref: "#/components/schemas/Circle"
         - type: object
-          required: [members, removedMembers]
+          required: [members, pending, approveNewMembers, inviteLink, decidedCount, owner]
           properties:
+            owner: { $ref: "#/components/schemas/PublicUser" }
             members:
               type: array
-              description: Owner first, then by join time.
+              description: Active members, owner first, then by join time.
               items: { $ref: "#/components/schemas/CircleMember" }
-            removedMembers:
+            pending:
               type: array
-              description: |
-                Owner only (empty for members): people the owner removed, newest first. They cannot
-                rejoin until the owner allows them back.
-              items: { $ref: "#/components/schemas/RemovedMember" }
+              description: "Owner only (empty for members): people asking to join, oldest first."
+              items: { $ref: "#/components/schemas/PendingMember" }
+            approveNewMembers: { type: boolean }
+            inviteLink: { $ref: "#/components/schemas/InviteLink" }
+            decidedCount:
+              type: integer
+              description: Closed petitions in the circle.
 
     CircleList:
       type: object
@@ -1588,25 +2106,53 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Circle" }
 
+    MembershipStatus:
+      type: string
+      enum: [none, pending, member]
+
     CircleInvite:
       type: object
-      required: [circleId, circleName, ownerName, memberCount, alreadyMember, removed]
+      required: [circle, owner, memberCount, votingCount, membersPreview, approveNewMembers, status]
       properties:
-        circleId: { type: string, format: uuid }
-        circleName: { type: string }
-        ownerName: { type: string }
+        circle: { $ref: "#/components/schemas/CircleRef" }
+        owner: { $ref: "#/components/schemas/PublicUser" }
         memberCount: { type: integer }
-        alreadyMember: { type: boolean }
-        removed:
-          type: boolean
-          description: The owner removed the caller; joining answers 403 `removed_from_circle`.
+        votingCount: { type: integer }
+        membersPreview:
+          type: array
+          items: { $ref: "#/components/schemas/PublicUser" }
+        approveNewMembers: { type: boolean }
+        status:
+          allOf: [{ $ref: "#/components/schemas/MembershipStatus" }]
+          description: The caller's standing; `none` when signed out.
 
-    RemovedMember:
+    JoinResult:
       type: object
-      required: [user, removedAt]
+      required: [status, circle]
       properties:
-        user: { $ref: "#/components/schemas/PublicUser" }
-        removedAt: { type: string, format: date-time }
+        status:
+          type: string
+          enum: [member, pending]
+        circle: { $ref: "#/components/schemas/CircleRef" }
+
+    InviteToCircle:
+      type: object
+      additionalProperties: false
+      required: [userId]
+      properties:
+        userId: { type: string, format: uuid }
+
+    CircleInvitation:
+      type: object
+      required: [id, circle, from, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        circle: { $ref: "#/components/schemas/CircleRef" }
+        from: { $ref: "#/components/schemas/PublicUser" }
+        status:
+          type: string
+          enum: [pending, accepted, declined]
+        createdAt: { type: string, format: date-time }
 
     Suspension:
       type: object
@@ -1632,25 +2178,25 @@ components:
         - id
         - email
         - displayName
+        - handle
         - createdAt
         - isStaff
         - suspension
-        - requestCount
+        - petitionCount
         - voteCount
-        - commentCount
         - openReportCount
       properties:
         id: { type: string, format: uuid }
         email: { type: string, nullable: true }
         displayName: { type: string }
+        handle: { type: string }
         createdAt: { type: string, format: date-time }
         isStaff: { type: boolean }
         suspension:
           allOf: [{ $ref: "#/components/schemas/Suspension" }]
           nullable: true
-        requestCount: { type: integer }
+        petitionCount: { type: integer }
         voteCount: { type: integer }
-        commentCount: { type: integer }
         openReportCount:
           type: integer
           description: Open reports about the user or anything they wrote.
@@ -1677,32 +2223,36 @@ components:
 
     ModerationContent:
       type: object
-      required: [author, authorSuspended, requestId, title, text, verdict, imageUrls, createdAt]
+      required: [author, authorSuspended, petitionId, title, text, side, imageUrls, avatarUrl, createdAt]
       properties:
         author: { $ref: "#/components/schemas/PublicUser" }
         authorSuspended: { type: boolean }
-        requestId:
+        petitionId:
           type: string
           format: uuid
           nullable: true
-          description: The request reported, or the one a reported vote or comment is on; null for users.
+          description: The petition reported, or the one a reported vote is on; null for users.
         title:
           type: string
           nullable: true
-          description: A reported request's title.
+          description: A reported petition's title.
         text:
           type: string
           description: |
-            What the author wrote: a request's reason, answers, and link; a comment's body; a
-            vote's reason; a user's display name.
-        verdict:
-          allOf: [{ $ref: "#/components/schemas/Verdict" }]
+            What the author wrote: a petition's reason and link; a vote's reason and tags; a user's
+            display name, handle, and expertise.
+        side:
+          allOf: [{ $ref: "#/components/schemas/Side" }]
           nullable: true
-          description: A reported vote's verdict.
+          description: A reported vote's side.
         imageUrls:
           type: array
           items: { type: string }
-          description: A reported request's photos.
+          description: A reported petition's photos.
+        avatarUrl:
+          type: string
+          nullable: true
+          description: A reported user's profile photo.
         createdAt:
           type: string
           format: date-time
@@ -1753,8 +2303,8 @@ components:
           enum: [allow, remove]
           description: |
             `allow`: the content stays or becomes visible; the reports are dismissed. `remove`: the
-            content is hidden from everyone but its author, or a reported user is suspended; the
-            reports are actioned.
+            content is hidden from everyone but its author, or a reported user is suspended (and
+            their profile photo removed); the reports are actioned.
         note:
           type: string
           minLength: 1
