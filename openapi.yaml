@@ -684,7 +684,7 @@ paths:
       tags: [push]
       description: |
         Idempotent per token; re-registering moves the token to the caller. `webKeys` is required
-        for `web` and not allowed for `expo` (400).
+        for `web` and allowed for no other kind; `sandbox` is only for `apns` (400 otherwise).
       requestBody:
         required: true
         content:
@@ -1963,12 +1963,22 @@ components:
       properties:
         kind:
           type: string
-          enum: [expo, web]
+          enum: [expo, web, apns, fcm]
+          description: |
+            `expo` for the Expo app, `web` for the PWA, `apns` for the native iOS app (Apple Push
+            Notification service), `fcm` for the native Android app (Firebase Cloud Messaging).
         token:
           type: string
           minLength: 1
           maxLength: 4096
-          description: Expo push token, or the Web Push subscription endpoint.
+          description: |
+            Expo push token, the Web Push subscription endpoint, the APNs device token as hex, or the
+            FCM registration token.
+        sandbox:
+          type: boolean
+          description: |
+            `apns` only: the token comes from a development build, so pushes go through Apple's sandbox
+            environment. Defaults to false (production).
         webKeys:
           type: object
           description: Required when `kind` is `web`.
