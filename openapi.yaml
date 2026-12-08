@@ -407,10 +407,11 @@ paths:
       description: |
         Reads a product page for the draft form: schema.org Product JSON-LD, then Open Graph and
         product meta tags, then microdata and the page title. Only http(s) URLs on public
-        addresses are fetched (every DNS answer and redirect is checked); pages are capped at
-        1.5 MB and 8 seconds; results are cached for 10 minutes. The product photo is copied into
+        addresses are fetched (every DNS answer and redirect is checked); only the first 4 MB of a
+        page is read, within 8 seconds; results are cached for 10 minutes. The product photo is copied into
         the caller's storage, so `image.path` can go in `imagePaths`. 400 for a URL that is not
-        http(s); 502 `unfurl_failed` when the page cannot be read.
+        http(s); 502 `unfurl_failed` when the page cannot be read, including when the shop answers
+        with a bot check instead of the page.
       parameters:
         - name: url
           in: query
