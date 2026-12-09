@@ -20,7 +20,7 @@ info:
     are shared as `https://<web origin>/join/{inviteCode}`. Sharing a petition URL does not
     grant access to it.
 
-    Rules (design/v1/RULES.md): a petition is open while `now < closesAt` and it was not ended early;
+    Rules (cartcourt-design/v1/RULES.md): a petition is open while `now < closesAt` and it was not ended early;
     `closesAt` starts at posting + 3 days and each of at most 2 extensions adds 3 days. The Throne
     is the vote with the earliest `firstAt`; changing sides keeps `firstAt`. The ruling is the
     side with more votes, the Throne's side on a tie, and `none` without votes. Withdrawing a
@@ -1403,7 +1403,7 @@ components:
       description: |
         `tech` Tech & gadgets, `clothes` Clothes & shoes, `home` Home & kitchen, `beauty` Beauty &
         self-care, `trips` Trips & experiences, `subscriptions` Subscriptions & apps, `other`
-        Anything else. Each has its own suggested vote tags (design/STYLE-GUIDE.md).
+        Anything else. Each has its own suggested vote tags (cartcourt-design/v1/STYLE-GUIDE.md).
       enum: [tech, clothes, home, beauty, trips, subscriptions, other]
 
     Visibility:
