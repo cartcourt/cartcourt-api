@@ -1,6 +1,6 @@
-# CartCourt API spec
+# Cartcourt API spec
 
-`openapi.yaml` is the contract for the CartCourt API, the single source of truth for every client and the server.
+`openapi.yaml` is the contract for the Cartcourt API, the single source of truth for every client and the server.
 
 | Repo | Uses it for |
 | --- | --- |
