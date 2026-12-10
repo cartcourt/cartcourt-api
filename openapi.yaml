@@ -1259,16 +1259,24 @@ components:
           type: string
           enum: [ok]
 
+    Emblem:
+      type: string
+      description: |
+        The court emblem shown inside the O when the user has no photo. Assigned at random when the
+        account is made; users can't choose or change it. Drawn from cartcourt-design v1 `EMBLEMS`.
+      enum: [sceptre, key, ring, goblet, candle, lantern, seal, quill, medal, shield, banner, fleur, tower, column, fountain, knight, rook, bishop, lion, peacock, swan, eagle, horse, scales, gavel, book, stamp]
+
     PublicUser:
       type: object
-      required: [id, displayName, avatarUrl, expertise, isTeam]
+      required: [id, displayName, avatarUrl, emblem, expertise, isTeam]
       properties:
         id: { type: string, format: uuid }
         displayName: { type: string }
         avatarUrl:
           type: string
           nullable: true
-          description: A square photo shown inside the O; null shows the initial instead.
+          description: A square photo shown inside the O; null shows the emblem instead.
+        emblem: { $ref: "#/components/schemas/Emblem" }
         expertise:
           type: string
           nullable: true
@@ -1336,6 +1344,7 @@ components:
         - displayName
         - avatarUrl
         - avatarPath
+        - emblem
         - expertise
         - timezone
         - createdAt
@@ -1348,6 +1357,7 @@ components:
         displayName: { type: string }
         avatarUrl: { type: string, nullable: true }
         avatarPath: { type: string, nullable: true }
+        emblem: { $ref: "#/components/schemas/Emblem" }
         expertise: { type: string, nullable: true }
         timezone:
           type: string
@@ -1527,6 +1537,7 @@ components:
         - link
         - imageUrls
         - imagePaths
+        - imageInfo
         - visibility
         - circle
         - invitees
@@ -1566,6 +1577,10 @@ components:
           nullable: true
           items: { type: string }
           description: The petitioner's storage paths of `imageUrls`, in order; null for everyone else.
+        imageInfo:
+          allOf: [{ $ref: "#/components/schemas/ImageInfo" }]
+          nullable: true
+          description: What the server measured in the first photo; null without a photo or until it is measured.
         visibility: { $ref: "#/components/schemas/Visibility" }
         circle:
           allOf: [{ $ref: "#/components/schemas/CircleRef" }]
@@ -1665,6 +1680,29 @@ components:
         items:
           type: array
           items: { $ref: "#/components/schemas/Vote" }
+
+    ImageInfo:
+      type: object
+      required: [aspectRatio, onWhite, trim]
+      description: |
+        Measured by the server when the first photo is saved (shop photos are cross-origin, so clients
+        can't read their pixels). Clients pick how to show the photo from it: `aspectRatio` over 1.5 is
+        a wide photo (a 112 px thumbnail on feed cards), `onWhite` puts it in the display niche.
+      properties:
+        aspectRatio:
+          type: number
+          format: double
+          description: Width divided by height.
+        onWhite:
+          type: boolean
+          description: A shop photo on a white background (at least two edges at least 35% near-white).
+        trim:
+          type: array
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items: { type: number, format: double }
+          description: The product's box inside the photo without the white margin, as x0, y0, x1, y1 from 0 to 1; null unless `onWhite`.
 
     StoredImage:
       type: object
