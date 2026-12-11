@@ -1488,7 +1488,7 @@ components:
 
     PickItem:
       type: object
-      required: [name, priceCents, currency, category, reason, link, imageUrls, imagePaths]
+      required: [name, priceCents, currency, category, reason, link, imageUrls, imagePaths, imageInfo]
       properties:
         name: { type: string }
         priceCents: { type: integer, format: int64 }
@@ -1505,6 +1505,12 @@ components:
           nullable: true
           items: { type: string }
           description: The petitioner's storage path of `imageUrls`; null for everyone else.
+        imageInfo:
+          allOf: [{ $ref: "#/components/schemas/ImageInfo" }]
+          nullable: true
+          description: |
+            What the server measured in this option's photo; null without a photo or until it is measured.
+            `onWhite` puts the photo in the option's tinted niche (Aegean for A, Olive for B).
 
     FeedTab:
       type: string
@@ -1794,7 +1800,7 @@ components:
       type: object
       required: [aspectRatio, onWhite, trim]
       description: |
-        Measured by the server when the first photo is saved (shop photos are cross-origin, so clients
+        Measured by the server when the first photo (or a `pick` option's photo) is saved (shop photos are cross-origin, so clients
         can't read their pixels). Clients pick how to show the photo from it: `aspectRatio` over 1.5 is
         a wide photo (a 112 px thumbnail on feed cards), `onWhite` puts it in the display niche.
       properties:
