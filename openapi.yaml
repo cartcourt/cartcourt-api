@@ -22,9 +22,10 @@ info:
 
     Rules (cartcourt-design/v1/RULES.md): a petition is open while `now < closesAt` and it was not ended early;
     `closesAt` starts at posting + 3 days and each of at most 2 extensions adds 3 days. The Throne
-    is the vote with the earliest `firstAt`; changing sides keeps `firstAt`. The ruling is the
-    side with more votes, the Throne's side on a tie, and `none` without votes. Withdrawing a
-    petition deletes it with its votes for everyone.
+    is the vote with the earliest `firstAt`; changing sides keeps `firstAt`. The petitioner can't
+    vote; everyone else votes once and may change sides until voting closes, but can't withdraw
+    the vote. The ruling is the side with more votes, the Throne's current side on a tie, and
+    `none` without votes. Withdrawing a petition deletes it with its votes for everyone.
 
     Accounts and limits: staff can suspend an account (`Profile.suspension`). A suspended
     account can still read, manage push targets, and delete itself; any other change answers
@@ -356,7 +357,9 @@ paths:
       description: |
         Casts or changes the caller's vote; one per person per petition. The vote counts at once;
         `reason` and `tags` are optional and replace the previous ones. Changing sides keeps
-        `firstAt`, so the Throne never moves. 403 `own_petition` for the petitioner; 409
+        `firstAt`, so the Throne never moves, and notifies no one: the petitioner's activity keeps
+        the first vote's entry and nothing marks the vote as changed. A vote can't be withdrawn
+        (`DELETE` answers 405 `method_not_allowed`). 403 `own_petition` for the petitioner; 409
         `invalid_state` once voting closed; 404 when the caller cannot see the petition.
       requestBody:
         required: true
@@ -1244,7 +1247,7 @@ components:
           type: string
           description: |
             Stable machine-readable code: `invalid_request`, `unauthorized`, `sign_in_required`,
-            `forbidden`, `not_found`, `own_petition`, `invalid_state`, `locked`,
+            `forbidden`, `not_found`, `method_not_allowed`, `own_petition`, `invalid_state`, `locked`,
             `no_extensions_left`, `already_reported`, `already_member`, `invite_expired`,
             `circle_full`, `too_many_circles`, `account_suspended`, `unfurl_failed`,
             `rate_limited`, `internal`, `unavailable`.
