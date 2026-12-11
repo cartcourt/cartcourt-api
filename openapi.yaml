@@ -1556,6 +1556,7 @@ components:
         - outcome
         - outcomeAt
         - myVote
+        - courtReasons
       properties:
         id: { type: string, format: uuid }
         author: { $ref: "#/components/schemas/PublicUser" }
@@ -1627,6 +1628,15 @@ components:
         myVote:
           allOf: [{ $ref: "#/components/schemas/Vote" }]
           nullable: true
+        courtReasons:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/Vote" }
+          description: |
+            The court's reasons under the vote on a card: up to 10 of other people's votes that carry a
+            reason or tags, newest change first. The caller's own vote is in `myVote`. Cards link to the
+            petition page ("See all N votes") when the tally holds more votes than these plus `myVote`;
+            the page lists every vote with `listVotes`.
 
     PetitionPage:
       type: object
