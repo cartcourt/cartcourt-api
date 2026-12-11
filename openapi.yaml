@@ -6,6 +6,7 @@ info:
     Think it over, together. A petitioner brings a purchase before the court; everyone allowed
     to see it votes Grant or Reconsider for 3 days. The first voter holds the Throne and breaks
     ties. When voting closes the court rules, and the petitioner says whether they bought it.
+    A "This or that?" petition (`kind` `pick`) holds two items instead; voters pick `a` or `b`.
 
     Authentication: Supabase Auth access tokens (`Authorization: Bearer <jwt>`).
 
@@ -135,7 +136,7 @@ paths:
       operationId: getMyTotals
       tags: [petitions]
       description: |
-        Saved (outcome `skipped`) and Good buys (outcome `bought`) per currency, and the current
+        Saved (outcome `skipped`) and Good buys (outcome `bought`, `bought-a`, `bought-b`) per currency, and the current
         month in the caller's time zone, counted by outcome date. Lists start with
         `primaryCurrency`, then by amount, largest first.
       responses:
@@ -203,6 +204,12 @@ paths:
         Presents a petition; voting opens now and closes in 3 days. `circle` needs the `circleId`
         of a circle the caller is an active member of; `invited` needs `inviteeIds` (people the
         caller may invite, see `listMyPeople`). Circle members and invitees are notified.
+
+        `kind` `buy` (the default) needs `title`, `priceCents`, `currency`, `category` and `reason`.
+        `kind` `pick` ("This or that?") needs `items`, exactly two, and allows none of `title`,
+        `priceCents`, `currency`, `category`, `reason`, `link` or `imagePaths`: the server sets them
+        from the items (`title` "A or B", the cheaper item's price, both reasons, item A's category).
+        Breaking a rule is 400 `invalid_request`.
       requestBody:
         required: true
         content:
@@ -329,7 +336,9 @@ paths:
       description: |
         "Did you buy it?": petitioner only (404 otherwise), once voting closed (409
         `invalid_state`). `bought` counts in Good buys, `skipped` in Saved; `unanswered` takes the
-        answer back. The answer can change any time.
+        answer back. The answer can change any time. A `pick` petition takes `bought-a` or
+        `bought-b` (that item's price counts in Good buys) instead of `bought`, and `skipped` saves
+        the cheaper item's price; a `buy` petition takes neither (400 `invalid_request`).
       requestBody:
         required: true
         content:
@@ -360,7 +369,9 @@ paths:
         `firstAt`, so the Throne never moves, and notifies no one: the petitioner's activity keeps
         the first vote's entry and nothing marks the vote as changed. A vote can't be withdrawn
         (`DELETE` answers 405 `method_not_allowed`). 403 `own_petition` for the petitioner; 409
-        `invalid_state` once voting closed; 404 when the caller cannot see the petition.
+        `invalid_state` once voting closed; 404 when the caller cannot see the petition. A `buy`
+        petition takes `grant` or `reconsider`, a `pick` petition `a` or `b`; another side is 400
+        `invalid_request`.
       requestBody:
         required: true
         content:
@@ -1430,17 +1441,70 @@ components:
       type: string
       enum: [voting, closed]
 
+    PetitionKind:
+      type: string
+      description: |
+        `buy`: "Buy or not?", one item, voters say Grant or Reconsider. `pick`: "This or that?", two
+        items in `items`, voters pick `a` or `b`; there is no "neither" side.
+      enum: [buy, pick]
+
     Side:
       type: string
-      enum: [grant, reconsider]
+      description: "`grant` or `reconsider` on a `buy` petition; `a` or `b` (an item) on a `pick` petition."
+      enum: [grant, reconsider, a, b]
 
     Ruling:
       type: string
-      enum: [granted, reconsider, none]
+      description: |
+        `granted` or `reconsider` on a `buy` petition, `a` or `b` (the picked item) on a `pick`
+        petition: the side with more votes, on a tie the Throne's side. `none` without votes.
+      enum: [granted, reconsider, a, b, none]
 
     Outcome:
       type: string
-      enum: [bought, skipped, unanswered]
+      description: "`bought` on a `buy` petition; `bought-a` or `bought-b` (the item bought) on a `pick` petition."
+      enum: [bought, bought-a, bought-b, skipped, unanswered]
+
+    PickItemInput:
+      type: object
+      additionalProperties: false
+      required: [name, priceCents, currency, category, reason]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000000 }
+        currency: { $ref: "#/components/schemas/Currency" }
+        category: { $ref: "#/components/schemas/Category" }
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Why this one.
+        link: { type: string, format: uri, maxLength: 2048 }
+        imagePaths:
+          type: array
+          maxItems: 1
+          items: { type: string, maxLength: 300 }
+          description: At most one photo, a path from `createUpload` (purpose `petition`) or `unfurlLink`.
+
+    PickItem:
+      type: object
+      required: [name, priceCents, currency, category, reason, link, imageUrls, imagePaths]
+      properties:
+        name: { type: string }
+        priceCents: { type: integer, format: int64 }
+        currency: { $ref: "#/components/schemas/Currency" }
+        category: { $ref: "#/components/schemas/Category" }
+        reason: { type: string }
+        link: { type: string, nullable: true }
+        imageUrls:
+          type: array
+          maxItems: 1
+          items: { type: string }
+        imagePaths:
+          type: array
+          nullable: true
+          items: { type: string }
+          description: The petitioner's storage path of `imageUrls`; null for everyone else.
 
     FeedTab:
       type: string
@@ -1449,8 +1513,17 @@ components:
     CreatePetition:
       type: object
       additionalProperties: false
-      required: [title, priceCents, currency, category, reason]
+      description: See `createPetition` for what each `kind` needs.
       properties:
+        kind:
+          allOf: [{ $ref: "#/components/schemas/PetitionKind" }]
+          description: Defaults to `buy`.
+        items:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { $ref: "#/components/schemas/PickItemInput" }
+          description: Option A and option B of a `pick` petition; not allowed on a `buy` petition.
         title: { type: string, minLength: 1, maxLength: 80 }
         priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000000 }
         currency: { $ref: "#/components/schemas/Currency" }
@@ -1480,7 +1553,15 @@ components:
       type: object
       additionalProperties: false
       minProperties: 1
+      description: |
+        A `buy` petition takes the item fields; a `pick` petition takes only `items`, both of them,
+        replacing the old ones (photos left out are deleted). Anything else is 400 `invalid_request`.
       properties:
+        items:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { $ref: "#/components/schemas/PickItemInput" }
         title: { type: string, minLength: 1, maxLength: 80 }
         priceCents: { type: integer, format: int64, minimum: 1, maximum: 100000000000 }
         currency: { $ref: "#/components/schemas/Currency" }
@@ -1502,6 +1583,7 @@ components:
     Tally:
       type: object
       required: [grant, reconsider]
+      description: On a `pick` petition `grant` counts the votes for item A and `reconsider` those for item B.
       properties:
         grant: { type: integer }
         reconsider: { type: integer }
@@ -1528,6 +1610,8 @@ components:
       type: object
       required:
         - id
+        - kind
+        - items
         - author
         - isMine
         - isStarter
@@ -1559,6 +1643,18 @@ components:
         - courtReasons
       properties:
         id: { type: string, format: uuid }
+        kind: { $ref: "#/components/schemas/PetitionKind" }
+        items:
+          type: array
+          nullable: true
+          minItems: 2
+          maxItems: 2
+          items: { $ref: "#/components/schemas/PickItem" }
+          description: |
+            Item A and item B of a `pick` petition; null on a `buy` petition. A `pick` petition's
+            `title` is "A or B", its price and currency are the cheaper item's (what counts as saved
+            if neither is bought), its `reason` joins both reasons, and it has no `link` or photos
+            of its own.
         author: { $ref: "#/components/schemas/PublicUser" }
         isMine: { type: boolean }
         isStarter:
@@ -1800,9 +1896,17 @@ components:
     ActivityPetition:
       type: object
       description: The petition as it is now, for the item's inline actions.
-      required: [id, title, author, status, closesAt, voteCount, extensionsUsed, outcome, myVoteSide]
+      required: [id, kind, itemNames, title, author, status, closesAt, voteCount, extensionsUsed, outcome, myVoteSide]
       properties:
         id: { type: string, format: uuid }
+        kind: { $ref: "#/components/schemas/PetitionKind" }
+        itemNames:
+          type: array
+          nullable: true
+          minItems: 2
+          maxItems: 2
+          items: { type: string }
+          description: The names of item A and item B of a `pick` petition; null on a `buy` petition.
         title: { type: string }
         author: { $ref: "#/components/schemas/PublicUser" }
         status: { $ref: "#/components/schemas/PetitionStatus" }
