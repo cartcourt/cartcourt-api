@@ -454,7 +454,7 @@ paths:
       operationId: listVotes
       tags: [votes]
       description: |
-        The court ("See who voted"): every vote the caller may see, earliest first. Votes by users
+        The court ("See who voted"): every vote the caller may see, newest first. Votes by users
         in a block relationship with the caller, by suspended users, or hidden by moderation are
         left out (the tally still counts them).
       security:
@@ -2434,12 +2434,10 @@ components:
         actors:
           type: array
           maxItems: 2
-          items:
-            allOf: [{ $ref: "#/components/schemas/PublicUser" }]
-            nullable: true
+          items: { $ref: "#/components/schemas/PublicUser" }
           description: |
-            `like`: the latest two people who liked it, newest first (null for one who hides their
-            name); empty for other kinds.
+            `like`: the latest two people who liked it, newest first, leaving out the comment's author
+            and the petitioner (a like is not a vote, so names are shown); empty for other kinds.
         actorCount:
           type: integer
           description: "`like`: how many people like it now (\"Kevin, Ana and 3 others\"); 0 for other kinds."
