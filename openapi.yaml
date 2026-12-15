@@ -15,6 +15,8 @@ info:
 
     Push notifications (Expo push for the mobile app, Web Push for the web app) carry a title, a
     body, and `data.path`: the in-app route to open, one of `/p/{petitionId}`,
+    `/p/{petitionId}?comment={entryId}` (open the petition at that discussion entry or reply, see
+    `listComments`), `/p/{petitionId}/verdict` (the petitioner's verdict),
     `/circles/{circleId}`, `/circles/{circleId}/settings` (join requests), or `/activity`. Web
     Push payloads are JSON `{"title", "body", "path"}`. Web and mobile share these routes, so
     `https://<web origin>/p/{petitionId}` links open the app when it is installed; circle invites
@@ -23,10 +25,12 @@ info:
 
     Rules (cartcourt-design/v1/RULES.md): a petition is open while `now < closesAt` and it was not ended early;
     `closesAt` starts at posting + 3 days and each of at most 2 extensions adds 3 days. The Throne
-    is the vote with the earliest `firstAt`; changing sides keeps `firstAt`. The petitioner can't
-    vote; everyone else votes once and may change sides until voting closes, but can't withdraw
-    the vote. The ruling is the side with more votes, the Throne's current side on a tie, and
-    `none` without votes. Withdrawing a petition deletes it with its votes for everyone.
+    is the earliest vote. The petitioner can't vote; everyone else votes once, and a vote is final:
+    it can't change sides or be withdrawn, only its reason and tags can be edited. The ruling is
+    the side with more votes, the Throne's side on a tie, and `none` without votes. A petition
+    that closes with votes gets a verdict document for its petitioner. Anyone signed in who can
+    see a petition may comment, reply and like, voted or not; comments never count as votes.
+    Withdrawing a petition deletes it with its votes and discussion for everyone.
 
     Accounts and limits: staff can suspend an account (`Profile.suspension`). A suspended
     account can still read, manage push targets, and delete itself; any other change answers
@@ -44,6 +48,7 @@ tags:
   - name: account
   - name: petitions
   - name: votes
+  - name: discussion
   - name: activity
   - name: circles
   - name: people
@@ -148,6 +153,33 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
+  /v1/me/comments:
+    get:
+      operationId: listMyComments
+      tags: [discussion]
+      description: |
+        "My comments": the caller's vote reasons, comments and replies, newest first, on petitions
+        they can still see. Deleted comments are left out. `type` `reasons` keeps vote reasons,
+        `comments` keeps comments and replies.
+      parameters:
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [all, reasons, comments]
+            default: all
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of what the caller wrote.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MyCommentPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
   /v1/me/people:
     get:
       operationId: listMyPeople
@@ -169,7 +201,8 @@ paths:
       operationId: listFeed
       tags: [petitions]
       description: |
-        Open petitions first, newest posted first; then closed ones, most recently closed first.
+        Open petitions first, newest posted first; then closed ones, most recently closed first
+        (closed petitions always come after open ones).
         `public`: public petitions, the caller's included; browsable signed out. `circles`:
         petitions in circles where the caller is an active member. `invited`: invited-only
         petitions the caller was invited to. `mine`: the caller's own, any visibility. Every tab
@@ -360,23 +393,47 @@ paths:
   /v1/petitions/{petitionId}/vote:
     parameters:
       - $ref: "#/components/parameters/PetitionId"
-    put:
+    post:
       operationId: castVote
       tags: [votes]
       description: |
-        Casts or changes the caller's vote; one per person per petition. The vote counts at once;
-        `reason` and `tags` are optional and replace the previous ones. Changing sides keeps
-        `firstAt`, so the Throne never moves, and notifies no one: the petitioner's activity keeps
-        the first vote's entry and nothing marks the vote as changed. A vote can't be withdrawn
-        (`DELETE` answers 405 `method_not_allowed`). 403 `own_petition` for the petitioner; 409
-        `invalid_state` once voting closed; 404 when the caller cannot see the petition. A `buy`
-        petition takes `grant` or `reconsider`, a `pick` petition `a` or `b`; another side is 400
-        `invalid_request`.
+        Casts the caller's vote; one per person per petition, and final (RULES R2). `reason` and
+        `tags` are optional. A second vote is 409 `already_voted`; edit the reason with
+        `updateVoteReason`. A vote can't be withdrawn (`DELETE` answers 405 `method_not_allowed`).
+        403 `own_petition` for the petitioner; 409 `invalid_state` once voting closed; 404 when the
+        caller cannot see the petition. A `buy` petition takes `grant` or `reconsider`, a `pick`
+        petition `a` or `b`; another side is 400 `invalid_request`. The petitioner is notified at
+        once (`newVotes`).
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: "#/components/schemas/VoteInput" }
+      responses:
+        "201":
+          description: The caller's vote.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Vote" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      operationId: updateVoteReason
+      tags: [votes]
+      description: |
+        Edits the reason and tags of the caller's vote; both replace the previous ones. The side
+        never changes: a body with `side` is 400 `invalid_request`. 404 without a vote (or when
+        the caller cannot see the petition); 409 `invalid_state` once voting closed. Notifies no
+        one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VoteReasonInput" }
       responses:
         "200":
           description: The caller's vote.
@@ -397,9 +454,9 @@ paths:
       operationId: listVotes
       tags: [votes]
       description: |
-        The court: every vote the caller may see, most recently cast or changed first. Votes by
-        users in a block relationship with the caller, by suspended users, or hidden by
-        moderation are left out (the tally still counts them).
+        The court ("See who voted"): every vote the caller may see, earliest first. Votes by users
+        in a block relationship with the caller, by suspended users, or hidden by moderation are
+        left out (the tally still counts them).
       security:
         - {}
         - bearerAuth: []
@@ -409,6 +466,178 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/VoteList" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/petitions/{petitionId}/comments:
+    parameters:
+      - $ref: "#/components/parameters/PetitionId"
+    get:
+      operationId: listComments
+      tags: [discussion]
+      description: |
+        The discussion (RULES R15). Level 1 is every vote with a reason or tags, and every comment;
+        a vote with neither is left out. Level 1 comes most liked first, then newest; each entry
+        holds all its replies, oldest first. A deleted comment or a cleared reason stays as a
+        placeholder (`deleted`) while it has replies, and is left out otherwise. Entries and replies
+        by users in a block relationship with the caller, by suspended users, or hidden by
+        moderation are left out. Readable signed out; 404 when the caller cannot see the petition.
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The discussion.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Discussion" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      operationId: createComment
+      tags: [discussion]
+      description: |
+        Comments on the petition, or replies when `replyTo` names a discussion entry or a reply.
+        Anyone signed in who can see the petition may comment, the petitioner included, voted or
+        not, open or closed. A reply to a reply joins the same level-1 entry and answers the
+        person who wrote the reply. 404 when the caller cannot see the petition or `replyTo` is
+        not in its discussion (or was deleted). The petitioner is told about a new comment
+        (`comments`), and the person answered about a reply.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommentInput" }
+      responses:
+        "201":
+          description: The new comment or reply, with no replies.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiscussionEntry" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/comments/{commentId}:
+    parameters:
+      - $ref: "#/components/parameters/CommentId"
+    delete:
+      operationId: deleteComment
+      tags: [discussion]
+      description: |
+        Deletes the caller's own comment or reply (403 `forbidden` for someone else's; 404 when
+        unknown). A level-1 comment that has replies, or a reply with later replies in its thread,
+        is kept as "This comment was deleted."; otherwise it disappears. Vote reasons are cleared
+        with `updateVoteReason` instead.
+      responses:
+        "204": { description: Deleted. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/comments/{commentId}/like:
+    parameters:
+      - $ref: "#/components/parameters/CommentId"
+    put:
+      operationId: likeComment
+      tags: [discussion]
+      description: |
+        Likes a comment or reply; liking twice changes nothing. Anyone signed in who can see it.
+        The petitioner's like shows as the author's rose (`appreciated`). Its author is told
+        (`likes`), once per person; taking a like back tells no one. 404 for a deleted comment.
+      responses:
+        "200":
+          description: The likes now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LikeState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: unlikeComment
+      tags: [discussion]
+      responses:
+        "200":
+          description: The likes now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LikeState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/votes/{voteId}/like:
+    parameters:
+      - $ref: "#/components/parameters/VoteId"
+    put:
+      operationId: likeVote
+      tags: [discussion]
+      description: As `likeComment`, for a vote's reason.
+      responses:
+        "200":
+          description: The likes now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LikeState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: unlikeVote
+      tags: [discussion]
+      responses:
+        "200":
+          description: The likes now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LikeState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/petitions/{petitionId}/verdict:
+    parameters:
+      - $ref: "#/components/parameters/PetitionId"
+    get:
+      operationId: getVerdict
+      tags: [petitions]
+      description: |
+        The petitioner's verdict document (RULES R16): issued when voting closes with at least one
+        vote. 404 for anyone else, and for a petition still voting or closed without votes.
+      responses:
+        "200":
+          description: The verdict.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Verdict" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/petitions/{petitionId}/verdict/seen:
+    parameters:
+      - $ref: "#/components/parameters/PetitionId"
+    post:
+      operationId: markVerdictSeen
+      tags: [petitions]
+      description: |
+        Records the first time the petitioner opened the verdict (`firstViewedAt`), after the
+        animation played; later calls keep the first time. 404 as `getVerdict`.
+      responses:
+        "200":
+          description: The verdict.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Verdict" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
@@ -445,8 +674,17 @@ paths:
     get:
       operationId: listActivity
       tags: [activity]
-      description: Votes, rulings, reminders, Thrones, and invitations for the caller, newest first.
+      description: |
+        The caller's activity, newest first, in two tabs. `votes`: votes on their petitions,
+        rulings, reminders, Thrones, and invitations. `comments`: comments on their petitions,
+        replies to them, likes on what they wrote (one item per comment or reason, naming the
+        latest people who liked it), and the author's rose.
       parameters:
+        - name: tab
+          in: query
+          schema:
+            allOf: [{ $ref: "#/components/schemas/ActivityTab" }]
+            default: votes
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
@@ -1193,6 +1431,16 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
+    CommentId:
+      name: commentId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    VoteId:
+      name: voteId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     Cursor:
       name: cursor
       in: query
@@ -1305,7 +1553,7 @@ components:
 
     NotificationPrefs:
       type: object
-      required: [results, closingSoon, newVotesDigest, throne, invites, outcomeReminders]
+      required: [results, closingSoon, newVotes, comments, likes, throne, invites, outcomeReminders]
       properties:
         results:
           type: boolean
@@ -1313,9 +1561,15 @@ components:
         closingSoon:
           type: boolean
           description: 12 hours before voting closes on my petitions. Default on.
-        newVotesDigest:
+        newVotes:
           type: boolean
-          description: A daily summary of new votes on my petitions. Default off.
+          description: Each new vote on my petitions, as it comes in. Default on.
+        comments:
+          type: boolean
+          description: Comments on my petitions and replies to me. Default on.
+        likes:
+          type: boolean
+          description: Likes on my comments and reasons, and the author's rose. Default on.
         throne:
           type: boolean
           description: When I take the Throne by voting first. Default on.
@@ -1333,7 +1587,9 @@ components:
       properties:
         results: { type: boolean }
         closingSoon: { type: boolean }
-        newVotesDigest: { type: boolean }
+        newVotes: { type: boolean }
+        comments: { type: boolean }
+        likes: { type: boolean }
         throne: { type: boolean }
         invites: { type: boolean }
         outcomeReminders: { type: boolean }
@@ -1646,7 +1902,9 @@ components:
         - outcome
         - outcomeAt
         - myVote
-        - courtReasons
+        - topComments
+        - commentCount
+        - verdict
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: "#/components/schemas/PetitionKind" }
@@ -1730,15 +1988,23 @@ components:
         myVote:
           allOf: [{ $ref: "#/components/schemas/Vote" }]
           nullable: true
-        courtReasons:
+        topComments:
           type: array
-          maxItems: 10
-          items: { $ref: "#/components/schemas/Vote" }
+          maxItems: 3
+          items: { $ref: "#/components/schemas/DiscussionEntry" }
           description: |
-            The court's reasons under the vote on a card: up to 10 of other people's votes that carry a
-            reason or tags, newest change first. The caller's own vote is in `myVote`. Cards link to the
-            petition page ("See all N votes") when the tally holds more votes than these plus `myVote`;
-            the page lists every vote with `listVotes`.
+            The discussion on a card: the 3 most liked level-1 entries (newest first on equal likes),
+            leaving out the caller's own vote reason, each with `replies` empty. The whole discussion
+            is `listComments`.
+        commentCount:
+          type: integer
+          description: |
+            Level-1 entries plus replies the caller may see, placeholders left out ("See all N
+            comments", "Discussion · N").
+        verdict:
+          allOf: [{ $ref: "#/components/schemas/Verdict" }]
+          nullable: true
+          description: The petitioner's verdict document; null for everyone else and without one.
 
     PetitionPage:
       type: object
@@ -1762,7 +2028,22 @@ components:
           type: array
           maxItems: 5
           items: { type: string, minLength: 1, maxLength: 40 }
-          description: Suggested tags the voter picked, shown as `#tag`.
+          description: |
+            Suggested tags the voter picked, shown as `#tag` under the reason, never merged into it.
+
+    VoteReasonInput:
+      type: object
+      additionalProperties: false
+      required: [reason, tags]
+      properties:
+        reason:
+          type: string
+          maxLength: 280
+          description: Empty clears the reason.
+        tags:
+          type: array
+          maxItems: 5
+          items: { type: string, minLength: 1, maxLength: 40 }
 
     Vote:
       type: object
@@ -1785,8 +2066,11 @@ components:
         firstAt:
           type: string
           format: date-time
-          description: When the vote was first cast; kept when changing sides.
-        updatedAt: { type: string, format: date-time }
+          description: When the vote was cast.
+        updatedAt:
+          type: string
+          format: date-time
+          description: When the reason or tags last changed.
 
     VoteList:
       type: object
@@ -1795,6 +2079,198 @@ components:
         items:
           type: array
           items: { $ref: "#/components/schemas/Vote" }
+
+    DiscussionKind:
+      type: string
+      description: "`vote`: a vote's reason and tags. `comment`: a comment or a reply."
+      enum: [vote, comment]
+
+    ReplyTarget:
+      type: object
+      required: [user, isMe]
+      description: The person a reply answers, shown as "@Name" at its start.
+      properties:
+        user:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: Null when they hide their name on votes ("@A member of the court").
+        isMe: { type: boolean }
+
+    DiscussionEntry:
+      type: object
+      required: [kind, id, rootId, author, isMine, isPetitioner, side, isThrone, text, tags, replyTo, createdAt, deleted, likeCount, likedByMe, appreciated, replyCount, replies]
+      description: A level-1 entry (a vote with a reason or tags, or a comment) or a reply to one.
+      properties:
+        kind: { $ref: "#/components/schemas/DiscussionKind" }
+        id:
+          type: string
+          format: uuid
+          description: The vote id for `vote`, else the comment id.
+        rootId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The level-1 entry a reply sits under; null on level 1.
+        author:
+          allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+          nullable: true
+          description: |
+            Null when the author hides their name on votes, unless it is the caller ("A member of
+            the court"), and on a deleted placeholder.
+        isMine: { type: boolean }
+        isPetitioner:
+          type: boolean
+          description: Written by the petitioner (the Author badge).
+        side:
+          allOf: [{ $ref: "#/components/schemas/Side" }]
+          nullable: true
+          description: The author's vote on this petition (the side tag by the name); null when they haven't voted.
+        isThrone:
+          type: boolean
+          description: The author holds the Throne.
+        text:
+          type: string
+          description: The reason or comment; empty on a placeholder and on a vote with tags only.
+        tags:
+          type: array
+          items: { type: string }
+          description: A vote's tags, shown as `#tag` under the text; empty for comments.
+        replyTo:
+          allOf: [{ $ref: "#/components/schemas/ReplyTarget" }]
+          nullable: true
+          description: Null on level 1.
+        createdAt:
+          type: string
+          format: date-time
+          description: When the vote was cast or the comment written.
+        deleted:
+          type: boolean
+          description: |
+            A deleted comment or cleared reason kept for its replies ("This comment was deleted.").
+        likeCount: { type: integer }
+        likedByMe: { type: boolean }
+        appreciated:
+          type: boolean
+          description: The petitioner liked it ("Appreciated by author" with the rose).
+        replyCount:
+          type: integer
+          description: Replies under a level-1 entry ("· N replies"); 0 on a reply.
+        replies:
+          type: array
+          items: { $ref: "#/components/schemas/DiscussionEntry" }
+          description: Oldest first, each with `replies` empty; empty on a reply and in `topComments`.
+
+    Discussion:
+      type: object
+      required: [items, count]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/DiscussionEntry" }
+        count:
+          type: integer
+          description: Level-1 entries and replies, placeholders left out (as `commentCount`).
+
+    CommentInput:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 500 }
+        replyTo:
+          type: object
+          additionalProperties: false
+          required: [kind, id]
+          description: The entry or reply this answers; leave out for a level-1 comment.
+          properties:
+            kind: { $ref: "#/components/schemas/DiscussionKind" }
+            id: { type: string, format: uuid }
+
+    LikeState:
+      type: object
+      required: [likedByMe, likeCount, appreciated]
+      properties:
+        likedByMe: { type: boolean }
+        likeCount: { type: integer }
+        appreciated: { type: boolean }
+
+    VerdictKind:
+      type: string
+      description: |
+        `permit`: a Purchase Permit (granted). `decision`: a Purchase Decision (reconsider).
+        `pick`: a Community Pick.
+      enum: [permit, decision, pick]
+
+    Verdict:
+      type: object
+      required: [kind, number, issuedAt, firstViewedAt, tie]
+      description: |
+        The document the petitioner gets when the petition closes with at least one vote. The item,
+        price, tally, ruling and Throne come from the petition.
+      properties:
+        kind: { $ref: "#/components/schemas/VerdictKind" }
+        number:
+          type: integer
+          description: Shown as "No. 0042".
+        issuedAt:
+          type: string
+          format: date-time
+          description: When the petition closed.
+        firstViewedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Null until the petitioner first opens it; clients play the stamp animation then.
+        tie:
+          type: boolean
+          description: The votes were even, so the Throne decided.
+
+    MyCommentKind:
+      type: string
+      enum: [reason, comment, reply]
+
+    MyComment:
+      type: object
+      required: [kind, id, rootId, petition, side, text, tags, replyTo, createdAt, likeCount, replyCount, appreciated]
+      properties:
+        kind: { $ref: "#/components/schemas/MyCommentKind" }
+        id:
+          type: string
+          format: uuid
+          description: The vote or comment; open the petition at it (`?comment=`).
+        rootId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The level-1 entry a reply sits under.
+        petition: { $ref: "#/components/schemas/ActivityPetition" }
+        side:
+          allOf: [{ $ref: "#/components/schemas/Side" }]
+          nullable: true
+          description: The caller's vote on the petition.
+        text: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        replyTo:
+          allOf: [{ $ref: "#/components/schemas/ReplyTarget" }]
+          nullable: true
+        createdAt: { type: string, format: date-time }
+        likeCount: { type: integer }
+        replyCount: { type: integer }
+        appreciated: { type: boolean }
+
+    MyCommentPage:
+      type: object
+      required: [items, nextCursor, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/MyComment" }
+        nextCursor: { type: string, nullable: true }
+        total:
+          type: integer
+          description: All of the caller's reasons and comments ("My comments · N"), whatever the filter.
 
     ImageInfo:
       type: object
@@ -1896,13 +2372,20 @@ components:
         caller's `petition`. `outcome_reminder`: "Did you buy it?" again, 7 days after the ruling.
         `throne`: the caller voted first on `petition`. `petition_invite`: `actor` asked the caller
         to judge `petition`. `circle_invite`: `actor` invited the caller to `circle`
-        (`invitation`). `join_request`: `actor` asks to join the caller's `circle`.
-      enum: [vote, ruling, closing_soon, outcome_reminder, throne, petition_invite, circle_invite, join_request]
+        (`invitation`). `join_request`: `actor` asks to join the caller's `circle`. On the comments
+        tab: `comment`: `actor` commented on the caller's `petition`. `reply`: `actor` replied to
+        the caller. `like`: `actors` liked the caller's `comment` (a comment, reply or reason).
+        `rose`: the petitioner (`actor`) appreciated the caller's `comment`.
+      enum: [vote, ruling, closing_soon, outcome_reminder, throne, petition_invite, circle_invite, join_request, comment, reply, like, rose]
+
+    ActivityTab:
+      type: string
+      enum: [votes, comments]
 
     ActivityPetition:
       type: object
       description: The petition as it is now, for the item's inline actions.
-      required: [id, kind, itemNames, title, author, status, closesAt, voteCount, extensionsUsed, outcome, myVoteSide]
+      required: [id, kind, itemNames, title, imageUrl, author, status, closesAt, voteCount, extensionsUsed, outcome, myVoteSide]
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: "#/components/schemas/PetitionKind" }
@@ -1914,6 +2397,10 @@ components:
           items: { type: string }
           description: The names of item A and item B of a `pick` petition; null on a `buy` petition.
         title: { type: string }
+        imageUrl:
+          type: string
+          nullable: true
+          description: The first photo (item A's, else item B's, on a `pick` petition) for the small thumbnail.
         author: { $ref: "#/components/schemas/PublicUser" }
         status: { $ref: "#/components/schemas/PetitionStatus" }
         closesAt: { type: string, format: date-time }
@@ -1929,7 +2416,7 @@ components:
 
     ActivityItem:
       type: object
-      required: [id, kind, createdAt, unread, actor, petition, circle, side, reason, tally, ruling, invitation]
+      required: [id, kind, createdAt, unread, actor, actors, actorCount, petition, circle, side, reason, tally, ruling, invitation, comment]
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: "#/components/schemas/ActivityKind" }
@@ -1939,6 +2426,18 @@ components:
           allOf: [{ $ref: "#/components/schemas/PublicUser" }]
           nullable: true
           description: Null when there is none, or a voter hides their name ("A member of the court").
+        actors:
+          type: array
+          maxItems: 2
+          items:
+            allOf: [{ $ref: "#/components/schemas/PublicUser" }]
+            nullable: true
+          description: |
+            `like`: the latest two people who liked it, newest first (null for one who hides their
+            name); empty for other kinds.
+        actorCount:
+          type: integer
+          description: "`like`: how many people like it now (\"Kevin, Ana and 3 others\"); 0 for other kinds."
         petition:
           allOf: [{ $ref: "#/components/schemas/ActivityPetition" }]
           nullable: true
@@ -1958,6 +2457,28 @@ components:
         invitation:
           allOf: [{ $ref: "#/components/schemas/CircleInvitation" }]
           nullable: true
+        comment:
+          allOf: [{ $ref: "#/components/schemas/ActivityComment" }]
+          nullable: true
+          description: "`comment`, `reply`: what `actor` wrote. `like`, `rose`: what the caller wrote. Null for other kinds."
+
+    ActivityComment:
+      type: object
+      required: [id, rootId, text, tags]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The comment, reply or vote; open the petition at it (`?comment=`).
+        rootId:
+          type: string
+          format: uuid
+          description: Its level-1 entry (itself for level 1), to reply under (`replyTo`) or expand.
+        text: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+          description: A vote reason's tags.
 
     ActivityPage:
       type: object
@@ -1970,14 +2491,20 @@ components:
 
     UnreadCount:
       type: object
-      required: [count]
+      required: [count, votes, comments]
       properties:
         count: { type: integer }
+        votes:
+          type: integer
+          description: Unread on the Votes tab.
+        comments:
+          type: integer
+          description: Unread on the Comments tab.
 
     ReportTargetType:
       type: string
       description: "`vote` reports come only from automated moderation."
-      enum: [petition, vote, user]
+      enum: [petition, vote, user, comment]
 
     ReportReason:
       type: string
@@ -1994,8 +2521,11 @@ components:
       properties:
         targetType:
           type: string
-          enum: [petition, user]
-        targetId: { type: string, format: uuid }
+          enum: [petition, user, comment]
+        targetId:
+          type: string
+          format: uuid
+          description: For `comment`, a comment or reply id, or a vote id to report a vote reason.
         reason: { $ref: "#/components/schemas/ReportReason" }
         details: { type: string, maxLength: 1000 }
 
@@ -2393,7 +2923,7 @@ components:
           type: string
           format: uuid
           nullable: true
-          description: The petition reported, or the one a reported vote is on; null for users.
+          description: The petition reported, or the one a reported vote or comment is on; null for users.
         title:
           type: string
           nullable: true
@@ -2401,8 +2931,8 @@ components:
         text:
           type: string
           description: |
-            What the author wrote: a petition's reason and link; a vote's reason and tags; a user's
-            display name and expertise.
+            What the author wrote: a petition's reason and link; a vote's reason and tags; a
+            comment's text; a user's display name and expertise.
         side:
           allOf: [{ $ref: "#/components/schemas/Side" }]
           nullable: true
