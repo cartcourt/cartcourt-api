@@ -682,9 +682,8 @@ paths:
       parameters:
         - name: tab
           in: query
-          schema:
-            allOf: [{ $ref: "#/components/schemas/ActivityTab" }]
-            default: votes
+          description: Defaults to `votes`.
+          schema: { $ref: "#/components/schemas/ActivityTab" }
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
@@ -701,10 +700,12 @@ paths:
     get:
       operationId: getUnreadActivityCount
       tags: [activity]
-      description: For the dot on Activity in the navigation.
+      description: |
+        For the dot on Activity in the navigation (`count`, both tabs) and the counts on its tabs.
+        Activity opens on the tab with news.
       responses:
         "200":
-          description: Items newer than the last "Mark all read".
+          description: Items newer than when each tab was last marked read.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UnreadCount" }
@@ -715,7 +716,11 @@ paths:
     post:
       operationId: markActivityRead
       tags: [activity]
-      description: Mark all read.
+      description: Marks a tab read when the caller looks at it; both tabs without `tab`.
+      parameters:
+        - name: tab
+          in: query
+          schema: { $ref: "#/components/schemas/ActivityTab" }
       responses:
         "204": { description: Everything up to now is read. }
         "401": { $ref: "#/components/responses/Unauthorized" }
