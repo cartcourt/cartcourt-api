@@ -122,8 +122,19 @@ paths:
     get:
       operationId: listMyPetitions
       tags: [petitions]
-      description: The caller's petitions (including ones moderation hid), newest posted first.
+      description: |
+        "My petitions": the caller's petitions (including ones moderation hid), newest posted
+        first. `filter` follows the caller's own answer to "Did you buy it?", exactly like
+        `getMyTotals`: `saved` keeps outcome `skipped`, `bought` keeps `bought`, `bought-a` and
+        `bought-b`; unanswered petitions are only in `all`. Like every list, items carry no
+        `link` (see `Petition.link`).
       parameters:
+        - name: filter
+          in: query
+          schema:
+            type: string
+            enum: [all, saved, bought]
+            default: all
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
@@ -141,9 +152,11 @@ paths:
       operationId: getMyTotals
       tags: [petitions]
       description: |
-        Saved (outcome `skipped`) and Good buys (outcome `bought`, `bought-a`, `bought-b`) per currency, and the current
-        month in the caller's time zone, counted by outcome date. Lists start with
-        `primaryCurrency`, then by amount, largest first.
+        The Me page summary. Saved (outcome `skipped`) and Good buys (outcome `bought`, `bought-a`,
+        `bought-b`) per currency: the caller's own answer to "Did you buy it?", not the ruling, so
+        they match `listMyPetitions` with `filter` `saved` and `bought`. Lists start with
+        `primaryCurrency`, then by amount, largest first. Also the number of the caller's
+        petitions and of what "My comments" lists.
       responses:
         "200":
           description: The caller's totals.
@@ -205,8 +218,8 @@ paths:
         (closed petitions always come after open ones).
         `public`: public petitions, the caller's included; browsable signed out. `circles`:
         petitions in circles where the caller is an active member. `invited`: invited-only
-        petitions the caller was invited to. `mine`: the caller's own, any visibility. Every tab
-        but `public` needs a signed-in caller (401). Petitions by users the caller muted are left
+        petitions the caller was invited to. There is no `mine` tab: the caller's own petitions are
+        `listMyPetitions`. Every tab but `public` needs a signed-in caller (401). Petitions by users the caller muted are left
         out of every tab; blocked users in either direction are never shown.
       security:
         - {}
@@ -242,7 +255,8 @@ paths:
         `kind` `pick` ("This or that?") needs `items`, exactly two, and allows none of `title`,
         `priceCents`, `currency`, `category`, `reason`, `link` or `imagePaths`: the server sets them
         from the items (`title` "A or B", the cheaper item's price, both reasons, item A's category).
-        Breaking a rule is 400 `invalid_request`.
+        Breaking a rule is 400 `invalid_request`; a bad `link` is 400 `link_not_https` or
+        `link_blocked` (see `CreatePetition.link`).
       requestBody:
         required: true
         content:
@@ -1514,7 +1528,7 @@ components:
             `forbidden`, `not_found`, `method_not_allowed`, `own_petition`, `invalid_state`, `locked`,
             `no_extensions_left`, `already_reported`, `already_member`, `invite_expired`,
             `circle_full`, `too_many_circles`, `account_suspended`, `unfurl_failed`,
-            `rate_limited`, `internal`, `unavailable`.
+            `rate_limited`, `internal`, `unavailable`, `link_not_https`, `link_blocked`.
         message:
           type: string
 
@@ -1740,7 +1754,15 @@ components:
           minLength: 1
           maxLength: 200
           description: Why this one.
-        link: { type: string, format: uri, maxLength: 2048 }
+        link:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: |
+            Optional product link, `https://` only (400 `link_not_https`, message "Use a link that
+            starts with https://"). A link on a malicious-URL list is 400 `link_blocked` ("This link
+            can't be added."). Tracking and referral parameters and the fragment are removed before
+            it is stored.
         imagePaths:
           type: array
           maxItems: 1
@@ -1749,14 +1771,21 @@ components:
 
     PickItem:
       type: object
-      required: [name, priceCents, currency, category, reason, link, imageUrls, imagePaths, imageInfo]
+      required: [name, priceCents, currency, category, reason, link, linkHost, imageUrls, imagePaths, imageInfo]
       properties:
         name: { type: string }
         priceCents: { type: integer, format: int64 }
         currency: { $ref: "#/components/schemas/Currency" }
         category: { $ref: "#/components/schemas/Category" }
         reason: { type: string }
-        link: { type: string, nullable: true }
+        link:
+          type: string
+          nullable: true
+          description: This option's product link; null wherever `Petition.link` is null.
+        linkHost:
+          type: string
+          nullable: true
+          description: The link's domain, without `www.`; null wherever `Petition.linkHost` is null.
         imageUrls:
           type: array
           maxItems: 1
@@ -1775,7 +1804,7 @@ components:
 
     FeedTab:
       type: string
-      enum: [public, circles, invited, mine]
+      enum: [public, circles, invited]
 
     CreatePetition:
       type: object
@@ -1796,7 +1825,15 @@ components:
         currency: { $ref: "#/components/schemas/Currency" }
         category: { $ref: "#/components/schemas/Category" }
         reason: { type: string, minLength: 1, maxLength: 300 }
-        link: { type: string, format: uri, maxLength: 2048 }
+        link:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: |
+            Optional product link, `https://` only (400 `link_not_https`, message "Use a link that
+            starts with https://"). A link on a malicious-URL list is 400 `link_blocked` ("This link
+            can't be added."). Tracking and referral parameters and the fragment are removed before
+            it is stored.
         imagePaths:
           type: array
           maxItems: 3
@@ -1889,6 +1926,7 @@ components:
         - category
         - reason
         - link
+        - linkHost
         - imageUrls
         - imagePaths
         - imageInfo
@@ -1937,7 +1975,23 @@ components:
         currency: { $ref: "#/components/schemas/Currency" }
         category: { $ref: "#/components/schemas/Category" }
         reason: { type: string }
-        link: { type: string, nullable: true }
+        link:
+          type: string
+          nullable: true
+          description: |
+            The product link (RULES R19), shown only on the petition page as "View on `linkHost`".
+            Only `getPetition` and the petitioner's own actions on it (create, edit, end, extend,
+            outcome) carry it; every list (feed, search, profiles, circles, My petitions) has null
+            here. It is also null for everyone but the petitioner while a report of *Spam or a
+            scam* or *Advertising or selling* is open on the petition. Links are stored `https://`
+            only, without tracking parameters or fragment.
+        linkHost:
+          type: string
+          nullable: true
+          description: |
+            The domain the server parsed from `link`, without `www.`; the only label to show for
+            the link. Null whenever the link must not be shown: no link, a list, or an open
+            spam or advertising report (for the petitioner too, who still gets `link` to edit).
         imageUrls:
           type: array
           items: { type: string }
@@ -2356,7 +2410,7 @@ components:
 
     Totals:
       type: object
-      required: [primaryCurrency, saved, goodBuys, month]
+      required: [primaryCurrency, saved, goodBuys, month, petitionCount, commentCount]
       properties:
         primaryCurrency:
           allOf: [{ $ref: "#/components/schemas/Currency" }]
@@ -2367,7 +2421,15 @@ components:
         goodBuys:
           type: array
           items: { $ref: "#/components/schemas/MoneyTotal" }
-        month: { $ref: "#/components/schemas/MonthTotals" }
+        month:
+          allOf: [{ $ref: "#/components/schemas/MonthTotals" }]
+          description: Deprecated; the Me page has no month box since 2026-12-15. To be removed.
+        petitionCount:
+          type: integer
+          description: The caller's petitions, as `listMyPetitions` with `filter` `all` lists them.
+        commentCount:
+          type: integer
+          description: What `listMyComments` with `type` `all` lists.
 
     ActivityKind:
       type: string
