@@ -730,7 +730,7 @@ paths:
     post:
       operationId: markActivityRead
       tags: [activity]
-      description: Marks a tab read when the caller looks at it; both tabs without `tab`.
+      description: Marks everything on a tab read ("Mark all read"); both tabs without `tab`.
       parameters:
         - name: tab
           in: query
@@ -738,6 +738,21 @@ paths:
       responses:
         "204": { description: Everything up to now is read. }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/activity/{activityId}/read:
+    parameters:
+      - $ref: "#/components/parameters/ActivityId"
+    post:
+      operationId: markActivityItemRead
+      tags: [activity]
+      description: |
+        Marks one item read when the caller opens it or acts on it; the rest of its tab stays as it
+        is. A `like` item is unread again when someone else likes the same comment.
+      responses:
+        "204": { description: The item is read. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/reports:
@@ -1431,6 +1446,11 @@ components:
       schema: { type: string, format: uuid }
     CircleId:
       name: circleId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ActivityId:
+      name: activityId
       in: path
       required: true
       schema: { type: string, format: uuid }
